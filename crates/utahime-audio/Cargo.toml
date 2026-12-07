@@ -1,0 +1,17 @@
+[package]
+name = "utahime-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Decoding, audio output, and the playback engine for Utahime"
+
+[dependencies]
+utahime-core = { path = "../utahime-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+symphonia.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading.workspace = true

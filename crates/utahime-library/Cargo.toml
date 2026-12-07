@@ -1,0 +1,19 @@
+[package]
+name = "utahime-library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Folder scanning, tag reading, and the SQLite library index for Utahime"
+
+[dependencies]
+utahime-core = { path = "../utahime-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+lofty.workspace = true
+rusqlite.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+tempfile = "=3.24.0"
