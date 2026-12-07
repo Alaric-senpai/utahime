@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/utahime-core",
     "crates/utahime-library",
+    "crates/utahime-lyrics",
     "crates/utahime-audio",
     "crates/utahime-app",
     "crates/utahime",
