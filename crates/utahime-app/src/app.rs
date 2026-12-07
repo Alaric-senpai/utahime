@@ -574,6 +574,9 @@ impl Utahime {
                 };
                 if lyrics.clicked() {
                     self.show_lyrics = !self.show_lyrics;
+                    if self.show_lyrics {
+                        self.lyric_line = None;
+                    }
                 }
                 if ui
                     .button("Add folder")
@@ -1335,8 +1338,8 @@ impl Utahime {
 
         if hide {
             self.show_lyrics = false;
-        }
-        if lyrics.is_some() {
+            self.lyric_line = None;
+        } else if lyrics.is_some() {
             self.lyric_line = active_line;
         }
         if let Some(position) = seek_to {
