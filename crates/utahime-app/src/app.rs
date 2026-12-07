@@ -18,6 +18,7 @@ use utahime_library::{Library, LibraryEvent, LibraryHandle, Playlist, Wake};
 
 use crate::covers::CoverLoader;
 use crate::lyrics::LyricsLoader;
+use crate::media::{MediaCommand, MediaSession};
 
 /// A sidebar destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,12 +60,12 @@ struct LyricScroll {
 
 /// Wakes the CPUI event loop from the library thread.
 #[derive(Default)]
-struct WakeHandle {
+pub(crate) struct WakeHandle {
     waker: Mutex<Option<Waker>>,
 }
 
 impl WakeHandle {
-    fn set(&self, waker: Waker) {
+    pub(crate) fn set(&self, waker: Waker) {
         let mut slot = self.waker.lock().unwrap_or_else(|error| error.into_inner());
         *slot = Some(waker);
     }
@@ -129,6 +130,10 @@ pub struct Utahime {
     notifications_off: bool,
     /// The track whose notification has not been sent yet.
     pending_notification: Option<Track>,
+    /// The OS media controls, once connected.
+    media: Option<MediaSession>,
+    /// Set once connecting failed, so it is not retried every frame.
+    media_off: bool,
 
     scan_status: Option<String>,
     message: Option<String>,
@@ -186,6 +191,8 @@ impl Utahime {
             notifications: None,
             notifications_off: false,
             pending_notification: None,
+            media: None,
+            media_off: false,
             scan_status: None,
             message: None,
             notice: None,
@@ -350,7 +357,10 @@ impl Utahime {
     }
 
     fn go_back(&mut self) {
-        if let Some(track) = self.queue.prev().cloned() {
+        // A media key's previous starts the current song over before moving on.
+        if self.position_ms > 3_000 {
+            self.seek_to(0);
+        } else if let Some(track) = self.queue.prev().cloned() {
             self.start(track);
         }
     }
@@ -373,6 +383,58 @@ impl Utahime {
                 }
             }
         }
+    }
+
+    fn pause(&mut self) {
+        if self.state == PlayerState::Playing {
+            self.player.pause();
+            self.state = PlayerState::Paused;
+        }
+    }
+
+    fn resume(&mut self) {
+        match self.state {
+            PlayerState::Paused => {
+                self.player.resume();
+                self.state = PlayerState::Playing;
+            }
+            PlayerState::Stopped => self.toggle(),
+            PlayerState::Playing => {}
+        }
+    }
+
+    /// Stops playback but keeps the current track loaded, so play resumes it.
+    fn stop(&mut self) {
+        if self.state != PlayerState::Stopped {
+            self.player.pause();
+            self.player.seek(0);
+            self.position_ms = 0;
+            self.seek_ms = 0.0;
+            self.state = PlayerState::Paused;
+        }
+    }
+
+    /// Moves the play position by an offset, clamped to the track.
+    fn seek_by(&mut self, forward: bool, milliseconds: u64) {
+        let duration = self.duration_ms;
+        let target = if forward {
+            self.position_ms.saturating_add(milliseconds)
+        } else {
+            self.position_ms.saturating_sub(milliseconds)
+        };
+        let target = if duration > 0 {
+            target.min(duration)
+        } else {
+            target
+        };
+        self.seek_to(target);
+    }
+
+    fn seek_to(&mut self, position_ms: u64) {
+        self.last_seek = Instant::now();
+        self.position_ms = position_ms;
+        self.seek_ms = position_ms as f64;
+        self.player.seek(position_ms);
     }
 
     fn report(&mut self, message: impl Into<String>) {
@@ -525,6 +587,58 @@ impl Utahime {
             tracing::warn!(%error, "could not show a track notification");
             self.notifications = None;
             self.notifications_off = true;
+        }
+    }
+
+    /// Connects the OS media controls once, applies their requests, and publishes the state.
+    fn service_media(&mut self, ui: &mut Ui<'_>) {
+        if self.media.is_none() && !self.media_off {
+            match MediaSession::connect(Arc::clone(&self.wake)) {
+                Ok(media) => self.media = Some(media),
+                Err(error) => {
+                    tracing::info!(%error, "OS media controls are unavailable");
+                    self.media_off = true;
+                }
+            }
+        }
+        let commands = match self.media.as_ref() {
+            Some(media) => media.events(),
+            None => return,
+        };
+        for command in commands {
+            match command {
+                MediaCommand::Play => self.resume(),
+                MediaCommand::Pause => self.pause(),
+                MediaCommand::Toggle => self.toggle(),
+                MediaCommand::Next => self.advance(false),
+                MediaCommand::Previous => self.go_back(),
+                MediaCommand::Stop => self.stop(),
+                MediaCommand::SeekBy {
+                    forward,
+                    milliseconds,
+                } => self.seek_by(forward, milliseconds),
+                MediaCommand::SeekTo(position) => self.seek_to(position),
+                MediaCommand::Volume(volume) => {
+                    self.volume = volume.clamp(0.0, 1.0);
+                    self.player.set_volume(self.volume);
+                }
+                MediaCommand::Raise => ui.focus_window(),
+                MediaCommand::Quit => ui.quit(),
+            }
+        }
+        let Some(media) = self.media.as_mut() else {
+            return;
+        };
+        let published = media.publish(
+            self.now_playing.as_ref(),
+            self.state,
+            self.position_ms,
+            self.volume,
+        );
+        if let Err(error) = published {
+            tracing::warn!(%error, "could not update the OS media controls");
+            self.media = None;
+            self.media_off = true;
         }
     }
 
@@ -1621,6 +1735,7 @@ impl App for Utahime {
         self.poll();
         self.apply_theme(ui);
         self.service_notifications(ui);
+        self.service_media(ui);
 
         if self.state == PlayerState::Playing {
             ui.request_repaint_after(Duration::from_millis(50));

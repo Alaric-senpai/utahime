@@ -5,5 +5,7 @@
 mod app;
 mod covers;
 mod lyrics;
+mod media;
 
 pub use app::{Utahime, run};
+pub use media::MediaCommand;
