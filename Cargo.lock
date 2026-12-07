@@ -2858,6 +2858,7 @@ dependencies = [
  "anyhow",
  "libloading 0.9.1",
  "symphonia",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "utahime-core",
