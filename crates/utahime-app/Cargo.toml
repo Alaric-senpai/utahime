@@ -7,11 +7,11 @@ license.workspace = true
 description = "CPUI desktop interface for Utahime"
 
 [dependencies]
-utahime-core = { path = "../utahime-core" }
-utahime-library = { path = "../utahime-library" }
-utahime-audio = { path = "../utahime-audio" }
-utahime-lyrics = { path = "../utahime-lyrics" }
-utahime-theme = { path = "../utahime-theme" }
+utahime-core = { path = "../utahime-core", version = "0.1.0" }
+utahime-library = { path = "../utahime-library", version = "0.1.0" }
+utahime-audio = { path = "../utahime-audio", version = "0.1.0" }
+utahime-lyrics = { path = "../utahime-lyrics", version = "0.1.0" }
+utahime-theme = { path = "../utahime-theme", version = "0.1.0" }
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

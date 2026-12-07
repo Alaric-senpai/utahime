@@ -7,6 +7,6 @@ license.workspace = true
 description = "A fast, low-memory local music player"
 
 [dependencies]
-utahime-app = { path = "../utahime-app" }
+utahime-app = { path = "../utahime-app", version = "0.1.0" }
 anyhow.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

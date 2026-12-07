@@ -7,7 +7,7 @@ license.workspace = true
 description = "Decoding, audio output, and the playback engine for Utahime"
 
 [dependencies]
-utahime-core = { path = "../utahime-core" }
+utahime-core = { path = "../utahime-core", version = "0.1.0" }
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

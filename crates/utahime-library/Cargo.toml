@@ -7,8 +7,8 @@ license.workspace = true
 description = "Folder scanning, tag reading, and the SQLite library index for Utahime"
 
 [dependencies]
-utahime-core = { path = "../utahime-core" }
-utahime-theme = { path = "../utahime-theme" }
+utahime-core = { path = "../utahime-core", version = "0.1.0" }
+utahime-theme = { path = "../utahime-theme", version = "0.1.0" }
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

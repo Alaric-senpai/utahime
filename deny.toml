@@ -1,0 +1,62 @@
+# cargo-deny policy for Utahime.
+#
+# Run locally with: cargo deny check
+# CI runs the same checks in .github/workflows/security.yml.
+
+[graph]
+# Platforms the project intends to ship on. Keeping this list narrow stops
+# unrelated platform crates from failing license or source checks.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
+
+[advisories]
+# Report every advisory, including unmaintained transitive crates. The ones
+# ignored below come from CPUI's accessibility and text-shaping stack; revisit
+# them whenever CPUI is upgraded.
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste is pulled in by CPUI's shaping stack" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is pulled in by CPUI; no replacement is available from this repository" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5 is pulled in by CPUI's accessibility stack (zbus 5)" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4 is pulled in by CPUI's accessibility stack (zbus 5)" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5 is pulled in by CPUI's accessibility stack (zbus 5)" },
+]
+
+[bans]
+# Duplicate versions are common in the GUI stack; report them without failing.
+multiple-versions = "warn"
+wildcards = "deny"
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[licenses]
+# Require high confidence before inferring a license from file text.
+confidence-threshold = 0.93
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+exceptions = []
