@@ -18,6 +18,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 cpui.workspace = true
 cpui-icons.workspace = true
+cpui-notify.workspace = true
 image.workspace = true
 
 [dev-dependencies]

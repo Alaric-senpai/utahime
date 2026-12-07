@@ -42,3 +42,4 @@ image = { version = "=0.25.10", default-features = false, features = [
 libloading = "=0.9.1"
 cpui = { version = "=0.1.4", features = ["jpeg"] }
 cpui-icons = "=0.1.4"
+cpui-notify = "=0.1.4"

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use cpui::{Align, App, AppControl, Color, FileDialog, IconName, Options, Theme, Ui, Waker};
+use cpui_notify::{Notification, Notifications};
 use utahime_audio::{Player, PlayerEvent, PlayerState};
 use utahime_core::{Queue, Repeat, Track, TrackId, UNKNOWN_ALBUM, format_duration};
 use utahime_library::theme::{Palette, theme_colors};
@@ -110,6 +111,11 @@ pub struct Utahime {
     /// The album the palette belongs to, so late cover results can be matched.
     palette_album: Option<String>,
     applied_theme: Option<(u32, u32)>,
+    notifications: Option<Notifications>,
+    /// Set once the session has no notification service, so it is not retried.
+    notifications_off: bool,
+    /// The track whose notification has not been sent yet.
+    pending_notification: Option<Track>,
 
     scan_status: Option<String>,
     message: Option<String>,
@@ -163,6 +169,9 @@ impl Utahime {
             palette: Palette::fallback(),
             palette_album: None,
             applied_theme: None,
+            notifications: None,
+            notifications_off: false,
+            pending_notification: None,
             scan_status: None,
             message: None,
             notice: None,
@@ -286,6 +295,7 @@ impl Utahime {
         self.lyric_line = None;
         self.select_palette(&track.album);
         self.now_playing = Some(track.clone());
+        self.pending_notification = Some(track.clone());
         self.position_ms = 0;
         self.duration_ms = track.duration_ms;
         self.seek_ms = 0.0;
@@ -319,6 +329,7 @@ impl Utahime {
             self.lyric_line = None;
             self.palette = Palette::fallback();
             self.palette_album = None;
+            self.pending_notification = None;
         }
     }
 
@@ -465,6 +476,40 @@ impl Utahime {
             palette_theme(&self.palette, true),
         );
         self.applied_theme = Some(key);
+    }
+
+    /// Shows a track-change notification when the window is in the background.
+    fn service_notifications(&mut self, ui: &mut Ui<'_>) {
+        let pending = self.pending_notification.take();
+        if self.notifications.is_none() && !self.notifications_off && pending.is_some() {
+            match Notifications::new("Utahime", ui.waker()) {
+                Ok(notifications) => self.notifications = Some(notifications),
+                Err(error) => {
+                    tracing::info!(%error, "system notifications are unavailable");
+                    self.notifications_off = true;
+                }
+            }
+        }
+        let Some(notifications) = self.notifications.as_ref() else {
+            return;
+        };
+        for key in notifications.clicked() {
+            if key == "now-playing" {
+                ui.focus_window();
+            }
+        }
+        let Some(track) = pending else {
+            return;
+        };
+        if ui.window_focused() {
+            return;
+        }
+        let sent = notifications.send("now-playing", track_notification(&track));
+        if let Err(error) = sent {
+            tracing::warn!(%error, "could not show a track notification");
+            self.notifications = None;
+            self.notifications_off = true;
+        }
     }
 
     fn sidebar(&mut self, ui: &mut Ui<'_>) {
@@ -1512,6 +1557,7 @@ impl App for Utahime {
         self.wake.set(ui.waker());
         self.poll();
         self.apply_theme(ui);
+        self.service_notifications(ui);
 
         if self.state == PlayerState::Playing {
             ui.request_repaint_after(Duration::from_millis(50));
@@ -1536,6 +1582,13 @@ impl App for Utahime {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.wake.set(app.waker());
     }
+}
+
+/// Builds the system notification shown when a new track starts.
+fn track_notification(track: &Track) -> Notification {
+    Notification::new(track.title.clone())
+        .body(format!("{} — {}", track.artist, track.album))
+        .silent(true)
 }
 
 /// Builds a CPUI theme for one appearance from a cover palette.
@@ -1653,6 +1706,23 @@ mod tests {
             palette_theme(&palette, false).accent,
             Color::hex(accent.to_hex())
         );
+    }
+
+    #[test]
+    fn a_track_notification_names_the_song_and_artist() {
+        let track = Track::new(
+            TrackId(7),
+            "/music/song.mp3",
+            "Song",
+            "Artist",
+            "Album",
+            None,
+            1_000,
+        );
+        let notification = track_notification(&track);
+        assert_eq!(notification.title, "Song");
+        assert_eq!(notification.body.as_deref(), Some("Artist — Album"));
+        assert!(notification.silent);
     }
 
     fn wait_for_lyrics(loader: &mut LyricsLoader) {
