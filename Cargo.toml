@@ -4,6 +4,7 @@ members = [
     "crates/utahime-core",
     "crates/utahime-library",
     "crates/utahime-lyrics",
+    "crates/utahime-theme",
     "crates/utahime-audio",
     "crates/utahime-app",
     "crates/utahime",
