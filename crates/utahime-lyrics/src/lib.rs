@@ -12,20 +12,26 @@ pub use parse::{Line, Lyrics, Word, parse, parse_bytes, parse_plain, parse_plain
 
 /// Finds the sidecar for `audio`, preferring timed lyrics over plain text.
 ///
-/// The sidecar keeps the audio file's base name. Both lower-case and upper-case extensions are
-/// accepted because libraries built on case-sensitive systems are often written elsewhere.
+/// The sidecar keeps the audio file's base name, either exactly (`Song.lrc`) or with the
+/// `_private` suffix SnapTube writes (`Song_private.lrc`). Both lower-case and upper-case
+/// extensions are accepted because libraries built on case-sensitive systems are often written
+/// elsewhere.
 #[must_use]
 pub fn find_sidecar(audio: &Path) -> Option<PathBuf> {
     let stem = audio.file_stem()?;
     let directory = audio.parent()?;
-    for extension in ["lrc", "LRC"] {
-        let candidate = directory.join(stem).with_extension(extension);
+    for suffix in [".lrc", "_private.lrc", ".LRC", "_private.LRC"] {
+        let mut name = stem.to_os_string();
+        name.push(suffix);
+        let candidate = directory.join(name);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    for extension in ["txt", "TXT"] {
-        let candidate = directory.join(stem).with_extension(extension);
+    for suffix in [".txt", "_private.txt", ".TXT", "_private.TXT"] {
+        let mut name = stem.to_os_string();
+        name.push(suffix);
+        let candidate = directory.join(name);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -74,6 +80,50 @@ mod tests {
         );
         write_sidecar(dir.path(), "Song.lrc", "[00:01.00]timed");
         assert_eq!(find_sidecar(&audio), Some(dir.path().join("Song.lrc")));
+    }
+
+    #[test]
+    fn snaptube_private_lrc_is_found_and_prefers_timed_lyrics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = dir.path().join("Song (Official Video)(MP3_70K).mp3");
+        std::fs::write(&audio, b"audio").expect("audio");
+
+        write_sidecar(
+            dir.path(),
+            "Song (Official Video)(MP3_70K)_private.lrc",
+            "plain",
+        );
+        let path = find_sidecar(&audio).expect("private lrc");
+        assert_eq!(
+            path,
+            dir.path()
+                .join("Song (Official Video)(MP3_70K)_private.lrc")
+        );
+        let lyrics = load_sidecar(&audio).expect("private lyrics");
+        assert!(!lyrics.synced, "an untimed lrc is shown as unsynced text");
+
+        // An exact sidecar name wins over the SnapTube suffix.
+        write_sidecar(
+            dir.path(),
+            "Song (Official Video)(MP3_70K).lrc",
+            "[00:01.00]timed",
+        );
+        let lyrics = load_sidecar(&audio).expect("exact lyrics");
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines[0].text, "timed");
+
+        // A private timed file still beats a plain text file.
+        std::fs::remove_file(dir.path().join("Song (Official Video)(MP3_70K).lrc"))
+            .expect("remove exact lrc");
+        write_sidecar(dir.path(), "Song (Official Video)(MP3_70K).txt", "plain");
+        write_sidecar(
+            dir.path(),
+            "Song (Official Video)(MP3_70K)_private.lrc",
+            "[00:02.00]private timed",
+        );
+        let lyrics = load_sidecar(&audio).expect("private timed");
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines[0].text, "private timed");
     }
 
     #[test]
