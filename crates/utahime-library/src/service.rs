@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use utahime_core::TrackId;
+use utahime_theme::Palette;
 
 use crate::db::{Library, LibraryError};
 use crate::scan::ScanReport;
@@ -46,6 +47,20 @@ pub enum LibraryCommand {
     },
     /// Delete a playlist.
     RemovePlaylist(i64),
+    /// Mark a track as a favourite, or clear the mark.
+    SetFavourite {
+        /// The track.
+        track: TrackId,
+        /// The new state.
+        favourite: bool,
+    },
+    /// Cache the palette extracted from an album cover.
+    SavePalette {
+        /// The album the palette belongs to.
+        album: String,
+        /// The extracted palette.
+        palette: Palette,
+    },
     /// Stop the worker.
     Shutdown,
 }
@@ -73,6 +88,8 @@ pub enum LibraryEvent {
     },
     /// Playlists were created, changed, or deleted.
     PlaylistsChanged,
+    /// The set of favourite tracks changed.
+    FavouritesChanged,
     /// A failure worth showing to the user.
     Error(String),
 }
@@ -134,6 +151,21 @@ impl LibraryHandle {
     /// Queues deletion of `playlist`.
     pub fn remove_playlist(&self, playlist: i64) {
         let _ = self.commands.send(LibraryCommand::RemovePlaylist(playlist));
+    }
+
+    /// Queues marking `track` as a favourite, or clearing the mark.
+    pub fn set_favourite(&self, track: TrackId, favourite: bool) {
+        let _ = self
+            .commands
+            .send(LibraryCommand::SetFavourite { track, favourite });
+    }
+
+    /// Queues caching `palette` for `album`.
+    pub fn save_palette(&self, album: impl Into<String>, palette: Palette) {
+        let _ = self.commands.send(LibraryCommand::SavePalette {
+            album: album.into(),
+            palette,
+        });
     }
 
     /// Takes the next event, without blocking.
@@ -228,6 +260,22 @@ fn run_worker(
                     let _ = events.send(LibraryEvent::Error(error.to_string()));
                 } else {
                     let _ = events.send(LibraryEvent::PlaylistsChanged);
+                }
+            }
+            LibraryCommand::SetFavourite { track, favourite } => {
+                match library.set_favourite(track, favourite) {
+                    Ok(true) => {
+                        let _ = events.send(LibraryEvent::FavouritesChanged);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        let _ = events.send(LibraryEvent::Error(error.to_string()));
+                    }
+                }
+            }
+            LibraryCommand::SavePalette { album, palette } => {
+                if let Err(error) = library.save_palette(&album, palette) {
+                    let _ = events.send(LibraryEvent::Error(error.to_string()));
                 }
             }
             LibraryCommand::Shutdown => break,
@@ -357,6 +405,38 @@ mod tests {
             LibraryEvent::PlaylistsChanged
         )));
         assert!(reader.playlists().expect("playlists").is_empty());
+    }
+
+    #[test]
+    fn favourite_commands_report_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("Alpha.mp3"), b"one").expect("write");
+        let wake = Arc::new(Counter::default());
+        let db = dir.path().join("library.db");
+        let handle = LibraryHandle::spawn(db.clone(), wake).expect("spawn");
+        handle.scan(dir.path().to_path_buf());
+        assert!(wait_for(&handle, |event| matches!(
+            event,
+            LibraryEvent::ScanFinished { .. }
+        )));
+
+        let reader = Library::open(&db).expect("reader");
+        let track = reader.all_tracks().expect("tracks").remove(0);
+        handle.set_favourite(track.id, true);
+        assert!(wait_for(&handle, |event| matches!(
+            event,
+            LibraryEvent::FavouritesChanged
+        )));
+        assert!(reader.favourite_ids().expect("ids").contains(&track.id.0));
+
+        handle.save_palette("Album", Palette::from_hex(0x11_22_33, 0x44_55_66));
+        let palette = loop {
+            if let Some(palette) = reader.palette("Album").expect("palette") {
+                break palette;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(palette, Palette::from_hex(0x11_22_33, 0x44_55_66));
     }
 
     #[test]

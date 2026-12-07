@@ -9,6 +9,7 @@ use std::time::UNIX_EPOCH;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use utahime_core::{Track, TrackId};
+use utahime_theme::Palette;
 
 use crate::meta::read_metadata;
 use crate::scan::{ScanReport, walk_audio_files};
@@ -102,7 +103,17 @@ impl Library {
                  PRIMARY KEY (playlist_id, track_id)
              );
              CREATE INDEX IF NOT EXISTS playlist_tracks_order
-                 ON playlist_tracks(playlist_id, position);",
+                 ON playlist_tracks(playlist_id, position);
+             CREATE TABLE IF NOT EXISTS favourites (
+                 track_id INTEGER PRIMARY KEY
+                     REFERENCES tracks(id) ON DELETE CASCADE,
+                 added_at INTEGER NOT NULL DEFAULT (unixepoch())
+             );
+             CREATE TABLE IF NOT EXISTS cover_palettes (
+                 album    TEXT PRIMARY KEY,
+                 dominant INTEGER NOT NULL,
+                 accent   INTEGER NOT NULL
+             );",
         )?;
         Ok(Self { conn })
     }
@@ -298,6 +309,83 @@ impl Library {
             .query_row(params![id.0], row_to_track)
             .optional()?;
         Ok(track)
+    }
+
+    /// Identities of every favourite track, for marking rows.
+    pub fn favourite_ids(&self) -> Result<HashSet<i64>, LibraryError> {
+        let mut statement = self.conn.prepare("SELECT track_id FROM favourites")?;
+        let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
+    }
+
+    /// Favourite tracks, most recently added first.
+    pub fn favourites(&self) -> Result<Vec<Track>, LibraryError> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {TRACK_COLUMNS_T} FROM favourites f
+             JOIN tracks t ON t.id = f.track_id
+             ORDER BY f.added_at DESC, t.id DESC"
+        ))?;
+        let rows = statement.query_map([], row_to_track)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Adds or removes a track from the favourites, returning whether anything changed.
+    pub fn set_favourite(&mut self, track: TrackId, favourite: bool) -> Result<bool, LibraryError> {
+        let changed = if favourite {
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tracks WHERE id = ?1)",
+                params![track.0],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(LibraryError::Invalid("no such track".to_owned()));
+            }
+            self.conn.execute(
+                "INSERT INTO favourites (track_id) VALUES (?1)
+                 ON CONFLICT(track_id) DO NOTHING",
+                params![track.0],
+            )?
+        } else {
+            self.conn.execute(
+                "DELETE FROM favourites WHERE track_id = ?1",
+                params![track.0],
+            )?
+        };
+        Ok(changed > 0)
+    }
+
+    /// The cached palette for `album`, when one was computed before.
+    pub fn palette(&self, album: &str) -> Result<Option<Palette>, LibraryError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT dominant, accent FROM cover_palettes WHERE album = ?1",
+                params![album],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(dominant, accent)| {
+            Palette::from_hex(
+                u32::try_from(dominant).unwrap_or(0),
+                u32::try_from(accent).unwrap_or(0),
+            )
+        }))
+    }
+
+    /// Stores or replaces the palette computed for `album`.
+    pub fn save_palette(&mut self, album: &str, palette: Palette) -> Result<(), LibraryError> {
+        self.conn.execute(
+            "INSERT INTO cover_palettes (album, dominant, accent) VALUES (?1, ?2, ?3)
+             ON CONFLICT(album) DO UPDATE SET
+                 dominant = excluded.dominant,
+                 accent = excluded.accent",
+            params![
+                album,
+                i64::from(palette.dominant.to_hex()),
+                i64::from(palette.accent.to_hex())
+            ],
+        )?;
+        Ok(())
     }
 
     /// Creates a playlist and returns its identity.
@@ -605,6 +693,60 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn favourites_toggle_and_cascade() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_song(dir.path(), "Alpha.mp3", b"one");
+        write_song(dir.path(), "Beta.flac", b"two");
+        let mut library = Library::open_in_memory().expect("open");
+        library.scan_folder(dir.path()).expect("scan");
+        let tracks = library.all_tracks().expect("tracks");
+        let alpha = tracks
+            .iter()
+            .find(|track| track.title == "Alpha")
+            .expect("alpha")
+            .id;
+        let beta = tracks
+            .iter()
+            .find(|track| track.title == "Beta")
+            .expect("beta")
+            .id;
+
+        assert!(library.favourite_ids().expect("ids").is_empty());
+        assert!(library.set_favourite(alpha, true).expect("like"));
+        assert!(
+            !library
+                .set_favourite(alpha, true)
+                .expect("repeat is a no-op")
+        );
+        assert!(library.set_favourite(beta, true).expect("like beta"));
+        assert_eq!(library.favourite_ids().expect("ids").len(), 2);
+        assert_eq!(library.favourites().expect("favourites").len(), 2);
+        assert!(library.set_favourite(beta, false).expect("unlike"));
+        let favourites = library.favourites().expect("favourites");
+        assert_eq!(favourites.len(), 1);
+        assert_eq!(favourites[0].id, alpha);
+        assert!(library.set_favourite(TrackId(9_999), true).is_err());
+
+        library.remove_folder(dir.path()).expect("remove folder");
+        assert!(
+            library.favourites().expect("after cascade").is_empty(),
+            "deleting tracks clears their favourites"
+        );
+    }
+
+    #[test]
+    fn palette_cache_round_trips() {
+        let mut library = Library::open_in_memory().expect("open");
+        assert!(library.palette("Album").expect("missing").is_none());
+        let palette = utahime_theme::Palette::from_hex(0x12_34_56, 0xab_cd_ef);
+        library.save_palette("Album", palette).expect("save");
+        assert_eq!(library.palette("Album").expect("read"), Some(palette));
+        let replacement = utahime_theme::Palette::from_hex(0x00_00_00, 0xff_ff_ff);
+        library.save_palette("Album", replacement).expect("replace");
+        assert_eq!(library.palette("Album").expect("read"), Some(replacement));
     }
 
     #[test]

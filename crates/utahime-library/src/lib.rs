@@ -15,3 +15,4 @@ pub use db::{Library, LibraryError, Playlist};
 pub use meta::{TrackMetadata, read_metadata};
 pub use scan::{AUDIO_EXTENSIONS, ScanReport, is_audio_path, walk_audio_files};
 pub use service::{LibraryCommand, LibraryEvent, LibraryHandle, Wake};
+pub use utahime_theme as theme;

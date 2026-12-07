@@ -8,6 +8,7 @@ description = "Folder scanning, tag reading, and the SQLite library index for Ut
 
 [dependencies]
 utahime-core = { path = "../utahime-core" }
+utahime-theme = { path = "../utahime-theme" }
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
