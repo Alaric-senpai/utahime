@@ -11,7 +11,7 @@ mod service;
 pub use cover::{
     CoverImage, embedded_cover, load_cover_thumbnail, sidecar_cover, thumbnail_from_bytes,
 };
-pub use db::{Library, LibraryError};
+pub use db::{Library, LibraryError, Playlist};
 pub use meta::{TrackMetadata, read_metadata};
 pub use scan::{AUDIO_EXTENSIONS, ScanReport, is_audio_path, walk_audio_files};
 pub use service::{LibraryCommand, LibraryEvent, LibraryHandle, Wake};

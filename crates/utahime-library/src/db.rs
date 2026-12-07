@@ -22,6 +22,20 @@ pub enum LibraryError {
     /// A folder or file could not be read.
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    /// The request was malformed, such as an empty playlist name.
+    #[error("invalid request: {0}")]
+    Invalid(String),
+}
+
+/// A user-created playlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Playlist {
+    /// Database identity, stable across renames.
+    pub id: i64,
+    /// Display name, unique among playlists.
+    pub name: String,
+    /// Number of tracks in the playlist.
+    pub track_count: usize,
 }
 
 /// A connection to the library index.
@@ -74,7 +88,21 @@ impl Library {
              CREATE INDEX IF NOT EXISTS tracks_genre ON tracks(genre);
              CREATE TABLE IF NOT EXISTS folders (
                  path TEXT PRIMARY KEY
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS playlists (
+                 id   INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE
+             );
+             CREATE TABLE IF NOT EXISTS playlist_tracks (
+                 playlist_id INTEGER NOT NULL
+                     REFERENCES playlists(id) ON DELETE CASCADE,
+                 track_id    INTEGER NOT NULL
+                     REFERENCES tracks(id) ON DELETE CASCADE,
+                 position    INTEGER NOT NULL,
+                 PRIMARY KEY (playlist_id, track_id)
+             );
+             CREATE INDEX IF NOT EXISTS playlist_tracks_order
+                 ON playlist_tracks(playlist_id, position);",
         )?;
         Ok(Self { conn })
     }
@@ -271,10 +299,109 @@ impl Library {
             .optional()?;
         Ok(track)
     }
+
+    /// Creates a playlist and returns its identity.
+    ///
+    /// Creating a name that already exists returns the existing playlist instead of failing.
+    pub fn create_playlist(&mut self, name: &str) -> Result<i64, LibraryError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(LibraryError::Invalid("a playlist needs a name".to_owned()));
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO playlists (name) VALUES (?1)",
+            params![name],
+        )?;
+        let id = self.conn.query_row(
+            "SELECT id FROM playlists WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    /// Every playlist with its track count, sorted by name.
+    pub fn playlists(&self) -> Result<Vec<Playlist>, LibraryError> {
+        let mut statement = self.conn.prepare(
+            "SELECT p.id, p.name, COUNT(pt.track_id)
+             FROM playlists p
+             LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+             GROUP BY p.id, p.name
+             ORDER BY p.name COLLATE NOCASE",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(Playlist {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                track_count: row.get::<_, i64>(2)?.max(0) as usize,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Appends `track` to a playlist. A track already in the playlist stays where it is.
+    pub fn add_to_playlist(
+        &mut self,
+        playlist_id: i64,
+        track: TrackId,
+    ) -> Result<(), LibraryError> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM playlists WHERE id = ?1)",
+            params![playlist_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(LibraryError::Invalid("no such playlist".to_owned()));
+        }
+        self.conn.execute(
+            "INSERT INTO playlist_tracks (playlist_id, track_id, position)
+             SELECT ?1, ?2, COALESCE(MAX(position) + 1, 0)
+             FROM playlist_tracks WHERE playlist_id = ?1
+             ON CONFLICT(playlist_id, track_id) DO NOTHING",
+            params![playlist_id, track.0],
+        )?;
+        Ok(())
+    }
+
+    /// Tracks in a playlist, in the order they were added.
+    pub fn playlist_tracks(&self, playlist_id: i64) -> Result<Vec<Track>, LibraryError> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {TRACK_COLUMNS_T} FROM playlist_tracks pt
+             JOIN tracks t ON t.id = pt.track_id
+             WHERE pt.playlist_id = ?1
+             ORDER BY pt.position, pt.rowid"
+        ))?;
+        let rows = statement.query_map(params![playlist_id], row_to_track)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Removes one track from a playlist, keeping the order of the rest.
+    pub fn remove_from_playlist(
+        &mut self,
+        playlist_id: i64,
+        track: TrackId,
+    ) -> Result<bool, LibraryError> {
+        let removed = self.conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
+            params![playlist_id, track.0],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// Deletes a playlist and its membership rows.
+    pub fn remove_playlist(&mut self, playlist_id: i64) -> Result<bool, LibraryError> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        Ok(removed > 0)
+    }
 }
 
 const TRACK_COLUMNS: &str = "id, path, title, artist, album, genre, duration_ms, \
                              track_no, disc_no, year";
+
+const TRACK_COLUMNS_T: &str = "t.id, t.path, t.title, t.artist, t.album, t.genre, \
+                               t.duration_ms, t.track_no, t.disc_no, t.year";
 
 fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
     Ok(Track {
@@ -478,6 +605,79 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn playlists_keep_tracks_in_added_order_and_cascade() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_song(dir.path(), "Alpha.mp3", b"one");
+        write_song(dir.path(), "Beta.flac", b"two");
+        let mut library = Library::open_in_memory().expect("open");
+        library.scan_folder(dir.path()).expect("scan");
+
+        let tracks = library.all_tracks().expect("tracks");
+        let alpha = tracks
+            .iter()
+            .find(|track| track.title == "Alpha")
+            .expect("alpha")
+            .clone();
+        let beta = tracks
+            .iter()
+            .find(|track| track.title == "Beta")
+            .expect("beta")
+            .clone();
+
+        let id = library.create_playlist("Road trip").expect("create");
+        assert_eq!(
+            library.create_playlist("  Road trip  ").expect("again"),
+            id,
+            "the same trimmed name returns the existing playlist"
+        );
+        library.add_to_playlist(id, beta.id).expect("add beta");
+        library.add_to_playlist(id, alpha.id).expect("add alpha");
+        library
+            .add_to_playlist(id, beta.id)
+            .expect("duplicate add is a no-op");
+
+        let playlists = library.playlists().expect("playlists");
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].name, "Road trip");
+        assert_eq!(playlists[0].track_count, 2);
+
+        let members = library.playlist_tracks(id).expect("members");
+        let titles: Vec<&str> = members.iter().map(|track| track.title.as_str()).collect();
+        assert_eq!(titles, ["Beta", "Alpha"], "insertion order is preserved");
+
+        assert!(
+            library
+                .remove_from_playlist(id, beta.id)
+                .expect("remove beta")
+        );
+        assert!(
+            !library
+                .remove_from_playlist(id, beta.id)
+                .expect("second removal is a no-op")
+        );
+        let remaining = library.playlist_tracks(id).expect("after removal");
+        let titles: Vec<String> = remaining.iter().map(|track| track.title.clone()).collect();
+        assert_eq!(titles, ["Alpha"]);
+
+        assert!(library.remove_playlist(id).expect("remove"));
+        assert!(library.playlist_tracks(id).expect("empty").is_empty());
+
+        let id = library.create_playlist("Ephemeral").expect("create");
+        library
+            .add_to_playlist(id, alpha.id)
+            .expect("add before folder removal");
+        assert_eq!(library.playlists().expect("count")[0].track_count, 1);
+        library.remove_folder(dir.path()).expect("remove folder");
+        assert_eq!(
+            library.playlists().expect("after cascade")[0].track_count,
+            0,
+            "deleting a track clears its playlist membership"
+        );
+        assert!(library.create_playlist("   ").is_err());
+        assert!(library.add_to_playlist(9_999, alpha.id).is_err());
     }
 
     #[test]

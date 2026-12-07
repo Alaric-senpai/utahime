@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use cpui::{Align, App, AppControl, FileDialog, IconName, Options, Ui, Waker};
 use utahime_audio::{Player, PlayerEvent, PlayerState};
-use utahime_core::{Queue, Repeat, Track, format_duration};
-use utahime_library::{Library, LibraryEvent, LibraryHandle, Wake};
+use utahime_core::{Queue, Repeat, Track, TrackId, format_duration};
+use utahime_library::{Library, LibraryEvent, LibraryHandle, Playlist, Wake};
 
 use crate::covers::CoverLoader;
 
@@ -22,6 +22,7 @@ enum View {
     Artists,
     Albums,
     Genres,
+    Playlists,
     Folders,
 }
 
@@ -31,6 +32,12 @@ enum Group {
     Artist(String),
     Album(String),
     Genre(String),
+    Playlist {
+        /// Index identity of the playlist.
+        id: i64,
+        /// Display name when the playlist was opened.
+        name: String,
+    },
     Folder(PathBuf),
 }
 
@@ -71,6 +78,9 @@ pub struct Utahime {
     artists: Vec<String>,
     albums: Vec<String>,
     genres: Vec<String>,
+    playlists: Vec<Playlist>,
+    playlist_choice: i64,
+    new_playlist: String,
     folders: Vec<PathBuf>,
     search: String,
     /// Indices into the active list that match the search.
@@ -88,6 +98,8 @@ pub struct Utahime {
 
     scan_status: Option<String>,
     message: Option<String>,
+    notice: Option<String>,
+    confirm_delete: Option<i64>,
 }
 
 impl Utahime {
@@ -112,6 +124,9 @@ impl Utahime {
             artists: Vec::new(),
             albums: Vec::new(),
             genres: Vec::new(),
+            playlists: Vec::new(),
+            playlist_choice: 0,
+            new_playlist: String::new(),
             folders: Vec::new(),
             search: String::new(),
             visible: Vec::new(),
@@ -126,6 +141,8 @@ impl Utahime {
             last_seek: Instant::now() - Duration::from_secs(1),
             scan_status: None,
             message: None,
+            notice: None,
+            confirm_delete: None,
         };
         app.refresh();
         Ok(app)
@@ -140,6 +157,14 @@ impl Utahime {
         self.artists = self.index.artists().unwrap_or_default();
         self.albums = self.index.albums().unwrap_or_default();
         self.genres = self.index.genres().unwrap_or_default();
+        self.playlists = self.index.playlists().unwrap_or_default();
+        if !self
+            .playlists
+            .iter()
+            .any(|playlist| playlist.id == self.playlist_choice)
+        {
+            self.playlist_choice = self.playlists.first().map_or(0, |playlist| playlist.id);
+        }
         self.folders = self.index.folders().unwrap_or_default();
         self.reload_drill();
         self.rebuild_visible();
@@ -154,6 +179,7 @@ impl Utahime {
             Group::Artist(name) => self.index.tracks_by_artist(&name),
             Group::Album(name) => self.index.tracks_by_album(&name),
             Group::Genre(name) => self.index.tracks_by_genre(&name),
+            Group::Playlist { id, .. } => self.index.playlist_tracks(id),
             Group::Folder(path) => self.index.tracks_in_folder(&path),
         };
         match result {
@@ -196,6 +222,7 @@ impl Utahime {
 
     fn close_group(&mut self) {
         self.drill = None;
+        self.confirm_delete = None;
         self.search.clear();
         self.drill_tracks.clear();
         self.rebuild_visible();
@@ -276,6 +303,12 @@ impl Utahime {
 
     fn report(&mut self, message: impl Into<String>) {
         self.message = Some(message.into());
+        self.notice = None;
+    }
+
+    fn notify(&mut self, message: impl Into<String>) {
+        self.notice = Some(message.into());
+        self.message = None;
     }
 
     /// Drains player and library events. Never blocks.
@@ -312,6 +345,7 @@ impl Utahime {
             match event {
                 LibraryEvent::ScanStarted(root) => {
                     self.message = None;
+                    self.notice = None;
                     self.scan_status = Some(format!("Scanning {}…", display_name(&root)));
                 }
                 LibraryEvent::ScanFinished { report, error } => {
@@ -325,7 +359,7 @@ impl Utahime {
                         ));
                     }
                 }
-                LibraryEvent::LibraryChanged => self.refresh(),
+                LibraryEvent::LibraryChanged | LibraryEvent::PlaylistsChanged => self.refresh(),
                 LibraryEvent::FolderRemoved { path, removed } => {
                     self.scan_status = Some(format!(
                         "Removed {} ({} tracks)",
@@ -379,6 +413,13 @@ impl Utahime {
                     self.close_group();
                 }
                 if ui
+                    .sidebar_item(&mut self.view, View::Playlists, "Playlists")
+                    .icon(IconName::List)
+                    .clicked()
+                {
+                    self.close_group();
+                }
+                if ui
                     .sidebar_item(&mut self.view, View::Folders, "Folders")
                     .icon(IconName::Folder)
                     .clicked()
@@ -408,6 +449,12 @@ impl Utahime {
                     ui.text(message)
                         .text_sm()
                         .text_color(theme.danger)
+                        .truncate();
+                }
+                if let Some(notice) = &self.notice {
+                    ui.text(notice)
+                        .text_sm()
+                        .text_color(theme.accent)
                         .truncate();
                 }
                 if ui
@@ -506,6 +553,14 @@ impl Utahime {
                         }
                     }
                 }
+                View::Playlists => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Playlists");
+                        self.track_list(ui);
+                    } else {
+                        self.playlists_page(ui);
+                    }
+                }
                 View::Folders => {
                     if self.drill.is_some() {
                         self.drill_header(ui, "Folders");
@@ -562,6 +617,7 @@ impl Utahime {
             Some(Group::Artist(name)) | Some(Group::Album(name)) | Some(Group::Genre(name)) => {
                 name.clone()
             }
+            Some(Group::Playlist { name, .. }) => name.clone(),
             Some(Group::Folder(path)) => display_name(path),
             None => fallback.to_owned(),
         };
@@ -569,8 +625,13 @@ impl Utahime {
             Some(Group::Artist(_)) => "Artists",
             Some(Group::Album(_)) => "Albums",
             Some(Group::Genre(_)) => "Genres",
+            Some(Group::Playlist { .. }) => "Playlists",
             Some(Group::Folder(_)) => "Folders",
             None => fallback,
+        };
+        let playlist = match &self.drill {
+            Some(Group::Playlist { id, name }) => Some((*id, name.clone())),
+            _ => None,
         };
         ui.row().w_fill().gap(12).items_center().children(|ui| {
             if ui
@@ -593,6 +654,28 @@ impl Utahime {
             {
                 self.close_search_and_play_all();
             }
+            if let Some((id, name)) = &playlist {
+                let label = if self.confirm_delete == Some(*id) {
+                    "Confirm delete"
+                } else {
+                    "Delete"
+                };
+                if ui
+                    .button(label)
+                    .icon(IconName::Trash)
+                    .small()
+                    .ghost()
+                    .clicked()
+                {
+                    if self.confirm_delete == Some(*id) {
+                        self.library.remove_playlist(*id);
+                        self.notify(format!("Deleted “{name}”"));
+                        self.close_group();
+                    } else {
+                        self.confirm_delete = Some(*id);
+                    }
+                }
+            }
         });
     }
 
@@ -601,6 +684,133 @@ impl Utahime {
         self.rebuild_visible();
         if let Some(&first) = self.visible.first() {
             self.play_base_index(first);
+        }
+    }
+
+    /// The playlist tracks are appended to, when the choice still exists.
+    fn playlist_target(&self) -> Option<i64> {
+        self.playlists
+            .iter()
+            .any(|playlist| playlist.id == self.playlist_choice)
+            .then_some(self.playlist_choice)
+    }
+
+    /// A compact playlist chooser shown above any track list.
+    fn playlist_bar(&mut self, ui: &mut Ui<'_>) {
+        if self.playlists.is_empty() {
+            return;
+        }
+        let options: Vec<(i64, String)> = self
+            .playlists
+            .iter()
+            .map(|playlist| (playlist.id, playlist.name.clone()))
+            .collect();
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text("Add tracks to").text_sm().muted();
+            ui.select(&mut self.playlist_choice, &options)
+                .small()
+                .w(180);
+            ui.text("then press + on a row.").text_sm().muted();
+        });
+    }
+
+    /// The list of playlists, with creation and a play shortcut.
+    fn playlists_page(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.row().w_fill().gap(12).items_center().children(|ui| {
+            ui.heading("Playlists");
+            let count = self.playlists.len();
+            ui.text(playlist_count_label(count)).text_sm().muted();
+            ui.spacer();
+            ui.text_input(&mut self.new_playlist)
+                .placeholder("New playlist name")
+                .w(220);
+        });
+
+        let mut create = false;
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if ui
+                .button("Create playlist")
+                .icon(IconName::Plus)
+                .primary()
+                .clicked()
+            {
+                create = true;
+            }
+            ui.text("Choose a playlist above a track list to add songs to it.")
+                .text_sm()
+                .muted();
+        });
+        if create {
+            let name = self.new_playlist.trim().to_owned();
+            if name.is_empty() {
+                self.report("A playlist needs a name.");
+            } else {
+                self.library.create_playlist(name.clone());
+                self.new_playlist.clear();
+                self.notify(format!("Created “{name}”"));
+            }
+        }
+
+        if self.playlists.is_empty() {
+            ui.text("No playlists yet.")
+                .muted()
+                .w_fill()
+                .text_align(Align::Start);
+            return;
+        }
+
+        let playlists = self.playlists.clone();
+        let mut open = None;
+        let mut play = None;
+        ui.list(playlists.len())
+            .row_height(46)
+            .fill()
+            .show(|ui, row| {
+                let playlist = &playlists[row];
+                let (start, response) = ui
+                    .row()
+                    .fill()
+                    .px(10)
+                    .gap(10)
+                    .items_center()
+                    .rounded(6)
+                    .hover(|style| style.bg(theme.background.mix(theme.foreground, 0.05)))
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::List)
+                            .size(18)
+                            .text_color(theme.muted_foreground);
+                        ui.column().w_fill().gap(1).children(|ui| {
+                            ui.text(&playlist.name).w_fill().truncate().font_medium();
+                            ui.text(count_label(playlist.track_count)).text_sm().muted();
+                        });
+                        ui.button("Play")
+                            .icon(IconName::Play)
+                            .small()
+                            .ghost()
+                            .icon_only()
+                            .tooltip("Play this playlist")
+                            .clicked()
+                    });
+                if start {
+                    play = Some(playlist.id);
+                } else if response.clicked() || response.double_clicked() {
+                    open = Some((playlist.id, playlist.name.clone()));
+                }
+            });
+
+        if let Some(id) = play {
+            match self.index.playlist_tracks(id) {
+                Ok(tracks) if !tracks.is_empty() => {
+                    self.queue.reset(tracks, 0);
+                    self.start_current();
+                }
+                Ok(_) => self.report("This playlist has no tracks yet."),
+                Err(error) => self.report(error.to_string()),
+            }
+        }
+        if let Some((id, name)) = open {
+            self.open_group(Group::Playlist { id, name });
         }
     }
 
@@ -643,11 +853,26 @@ impl Utahime {
             return;
         }
 
+        self.playlist_bar(ui);
+
+        let target = self.playlist_target();
+        let target_name = target.and_then(|id| {
+            self.playlists
+                .iter()
+                .find(|playlist| playlist.id == id)
+                .map(|playlist| playlist.name.clone())
+        });
+        let remove_from = match &self.drill {
+            Some(Group::Playlist { id, .. }) => Some(*id),
+            _ => None,
+        };
         let current_id = self.now_playing.as_ref().map(|track| track.id);
         let selected = self.selected;
         let base = self.base_tracks();
         let visible = &self.visible;
         let mut hit: Option<(usize, bool)> = None;
+        let mut add: Option<(TrackId, String)> = None;
+        let mut remove: Option<(TrackId, String)> = None;
         ui.list(visible.len())
             .row_height(44)
             .fill()
@@ -663,7 +888,7 @@ impl Utahime {
                 } else {
                     theme.background
                 };
-                let (play, response) = ui
+                let ((play, add_clicked, remove_clicked), response) = ui
                     .row()
                     .fill()
                     .px(10)
@@ -705,20 +930,64 @@ impl Utahime {
                             .muted()
                             .w(56)
                             .text_align(Align::End);
-                        ui.button("Play")
+                        let play_clicked = ui
+                            .button("Play")
                             .icon(IconName::Play)
                             .small()
                             .ghost()
                             .icon_only()
                             .tooltip("Play from here")
-                            .clicked()
+                            .clicked();
+                        let add_clicked = ui
+                            .button("Add to playlist")
+                            .icon(IconName::Plus)
+                            .small()
+                            .ghost()
+                            .icon_only()
+                            .tooltip("Add to the selected playlist")
+                            .disabled(target.is_none())
+                            .clicked();
+                        let remove_clicked = if remove_from.is_some() {
+                            ui.button("Remove from playlist")
+                                .icon(IconName::Trash)
+                                .small()
+                                .ghost()
+                                .icon_only()
+                                .tooltip("Remove from this playlist")
+                                .clicked()
+                        } else {
+                            false
+                        };
+                        (play_clicked, add_clicked, remove_clicked)
                     });
+                if add_clicked {
+                    add = Some((track.id, track.title.clone()));
+                }
+                if remove_clicked {
+                    remove = Some((track.id, track.title.clone()));
+                }
                 if play || response.double_clicked() {
                     hit = Some((base_index, true));
                 } else if response.clicked() {
                     hit = Some((base_index, false));
                 }
             });
+
+        if let Some((track, title)) = add {
+            match (target, target_name.as_deref()) {
+                (Some(playlist), Some(name)) => {
+                    self.library.add_to_playlist(playlist, track);
+                    self.notify(format!("Added “{title}” to “{name}”"));
+                }
+                _ => self.report("Choose a playlist first."),
+            }
+        }
+        if let Some((track, title)) = remove
+            && let Some(playlist) = remove_from
+        {
+            self.library.remove_from_playlist(playlist, track);
+            self.notify(format!("Removed “{title}” from the playlist"));
+        }
 
         if let Some((base_index, play)) = hit {
             if play {
@@ -948,6 +1217,13 @@ fn count_label(count: usize) -> String {
     match count {
         1 => "1 track".to_owned(),
         _ => format!("{count} tracks"),
+    }
+}
+
+fn playlist_count_label(count: usize) -> String {
+    match count {
+        1 => "1 playlist".to_owned(),
+        _ => format!("{count} playlists"),
     }
 }
 

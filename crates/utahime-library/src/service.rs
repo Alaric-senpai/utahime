@@ -10,6 +10,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use utahime_core::TrackId;
+
 use crate::db::{Library, LibraryError};
 use crate::scan::ScanReport;
 
@@ -26,6 +28,24 @@ pub enum LibraryCommand {
     Scan(PathBuf),
     /// Remove a root folder and its tracks.
     RemoveFolder(PathBuf),
+    /// Create a playlist with this name.
+    CreatePlaylist(String),
+    /// Append a track to a playlist.
+    AddToPlaylist {
+        /// The playlist identity.
+        playlist: i64,
+        /// The track to append.
+        track: TrackId,
+    },
+    /// Remove a track from a playlist.
+    RemoveFromPlaylist {
+        /// The playlist identity.
+        playlist: i64,
+        /// The track to remove.
+        track: TrackId,
+    },
+    /// Delete a playlist.
+    RemovePlaylist(i64),
     /// Stop the worker.
     Shutdown,
 }
@@ -51,6 +71,8 @@ pub enum LibraryEvent {
         /// Tracks deleted from the index.
         removed: usize,
     },
+    /// Playlists were created, changed, or deleted.
+    PlaylistsChanged,
     /// A failure worth showing to the user.
     Error(String),
 }
@@ -86,6 +108,32 @@ impl LibraryHandle {
     /// Queues removal of `root` and its tracks.
     pub fn remove_folder(&self, root: PathBuf) {
         let _ = self.commands.send(LibraryCommand::RemoveFolder(root));
+    }
+
+    /// Queues creation of a playlist.
+    pub fn create_playlist(&self, name: impl Into<String>) {
+        let _ = self
+            .commands
+            .send(LibraryCommand::CreatePlaylist(name.into()));
+    }
+
+    /// Queues appending `track` to `playlist`.
+    pub fn add_to_playlist(&self, playlist: i64, track: TrackId) {
+        let _ = self
+            .commands
+            .send(LibraryCommand::AddToPlaylist { playlist, track });
+    }
+
+    /// Queues removal of `track` from `playlist`.
+    pub fn remove_from_playlist(&self, playlist: i64, track: TrackId) {
+        let _ = self
+            .commands
+            .send(LibraryCommand::RemoveFromPlaylist { playlist, track });
+    }
+
+    /// Queues deletion of `playlist`.
+    pub fn remove_playlist(&self, playlist: i64) {
+        let _ = self.commands.send(LibraryCommand::RemovePlaylist(playlist));
     }
 
     /// Takes the next event, without blocking.
@@ -154,6 +202,34 @@ fn run_worker(
                     let _ = events.send(LibraryEvent::Error(error.to_string()));
                 }
             },
+            LibraryCommand::CreatePlaylist(name) => {
+                if let Err(error) = library.create_playlist(&name) {
+                    let _ = events.send(LibraryEvent::Error(error.to_string()));
+                } else {
+                    let _ = events.send(LibraryEvent::PlaylistsChanged);
+                }
+            }
+            LibraryCommand::AddToPlaylist { playlist, track } => {
+                if let Err(error) = library.add_to_playlist(playlist, track) {
+                    let _ = events.send(LibraryEvent::Error(error.to_string()));
+                } else {
+                    let _ = events.send(LibraryEvent::PlaylistsChanged);
+                }
+            }
+            LibraryCommand::RemoveFromPlaylist { playlist, track } => {
+                if let Err(error) = library.remove_from_playlist(playlist, track) {
+                    let _ = events.send(LibraryEvent::Error(error.to_string()));
+                } else {
+                    let _ = events.send(LibraryEvent::PlaylistsChanged);
+                }
+            }
+            LibraryCommand::RemovePlaylist(playlist) => {
+                if let Err(error) = library.remove_playlist(playlist) {
+                    let _ = events.send(LibraryEvent::Error(error.to_string()));
+                } else {
+                    let _ = events.send(LibraryEvent::PlaylistsChanged);
+                }
+            }
             LibraryCommand::Shutdown => break,
         }
         wake.wake();
@@ -208,7 +284,79 @@ mod tests {
         assert_eq!(report.files, 1);
         assert_eq!(report.added, 1);
         assert!(changed);
+        // The worker wakes the UI after it publishes both events, so allow a moment for that
+        // second thread to run before checking the counter.
+        for _ in 0..100 {
+            if wake.0.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(wake.0.load(Ordering::SeqCst) > 0);
+    }
+
+    fn wait_for<F>(handle: &LibraryHandle, mut matches: F) -> bool
+    where
+        F: FnMut(&LibraryEvent) -> bool,
+    {
+        for _ in 0..100 {
+            if let Some(event) = handle.recv_timeout(Duration::from_millis(50))
+                && matches(&event)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn playlist_commands_report_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("Alpha.mp3"), b"one").expect("write");
+        let wake = Arc::new(Counter::default());
+        let db = dir.path().join("library.db");
+        let handle = LibraryHandle::spawn(db.clone(), wake).expect("spawn");
+        handle.scan(dir.path().to_path_buf());
+        assert!(wait_for(&handle, |event| matches!(
+            event,
+            LibraryEvent::ScanFinished { .. }
+        )));
+
+        handle.create_playlist("Mix");
+        assert!(wait_for(&handle, |event| matches!(
+            event,
+            LibraryEvent::PlaylistsChanged
+        )));
+
+        let reader = Library::open(&db).expect("reader");
+        let track = reader.all_tracks().expect("tracks").remove(0);
+        let playlist = reader.playlists().expect("playlists")[0].id;
+
+        handle.add_to_playlist(playlist, track.id);
+        assert!(wait_for(&handle, |event| matches!(
+            event,
+            LibraryEvent::PlaylistsChanged
+        )));
+        assert_eq!(reader.playlist_tracks(playlist).expect("members").len(), 1);
+
+        handle.remove_from_playlist(playlist, track.id);
+        assert!(wait_for(&handle, |event| matches!(
+            event,
+            LibraryEvent::PlaylistsChanged
+        )));
+        assert!(
+            reader
+                .playlist_tracks(playlist)
+                .expect("members")
+                .is_empty()
+        );
+
+        handle.remove_playlist(playlist);
+        assert!(wait_for(&handle, |event| matches!(
+            event,
+            LibraryEvent::PlaylistsChanged
+        )));
+        assert!(reader.playlists().expect("playlists").is_empty());
     }
 
     #[test]
