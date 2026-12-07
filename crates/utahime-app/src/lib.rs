@@ -4,5 +4,6 @@
 
 mod app;
 mod covers;
+mod lyrics;
 
 pub use app::{Utahime, run};

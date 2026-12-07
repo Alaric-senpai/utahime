@@ -10,6 +10,8 @@ description = "CPUI desktop interface for Utahime"
 utahime-core = { path = "../utahime-core" }
 utahime-library = { path = "../utahime-library" }
 utahime-audio = { path = "../utahime-audio" }
+utahime-lyrics = { path = "../utahime-lyrics" }
+utahime-theme = { path = "../utahime-theme" }
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -17,3 +19,6 @@ tracing-subscriber.workspace = true
 cpui.workspace = true
 cpui-icons.workspace = true
 image.workspace = true
+
+[dev-dependencies]
+tempfile = "=3.27.0"

@@ -3,22 +3,26 @@
 //! The UI thread only reads the SQLite index and talks to background threads through channels.
 //! Scanning and cover decoding happen elsewhere; playback runs on the audio thread.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use cpui::{Align, App, AppControl, FileDialog, IconName, Options, Ui, Waker};
+use cpui::{Align, App, AppControl, Color, FileDialog, IconName, Options, Theme, Ui, Waker};
 use utahime_audio::{Player, PlayerEvent, PlayerState};
-use utahime_core::{Queue, Repeat, Track, TrackId, format_duration};
+use utahime_core::{Queue, Repeat, Track, TrackId, UNKNOWN_ALBUM, format_duration};
+use utahime_library::theme::{Palette, theme_colors};
 use utahime_library::{Library, LibraryEvent, LibraryHandle, Playlist, Wake};
 
 use crate::covers::CoverLoader;
+use crate::lyrics::LyricsLoader;
 
 /// A sidebar destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Songs,
+    Favourites,
     Artists,
     Albums,
     Genres,
@@ -74,6 +78,8 @@ pub struct Utahime {
     view: View,
     drill: Option<Group>,
     songs: Vec<Track>,
+    favourites: Vec<Track>,
+    favourite_ids: HashSet<i64>,
     drill_tracks: Vec<Track>,
     artists: Vec<String>,
     albums: Vec<String>,
@@ -95,6 +101,15 @@ pub struct Utahime {
     seek_ms: f64,
     volume: f32,
     last_seek: Instant,
+
+    lyrics: LyricsLoader,
+    show_lyrics: bool,
+    /// The line that was highlighted last frame, used to scroll only on a change.
+    lyric_line: Option<usize>,
+    palette: Palette,
+    /// The album the palette belongs to, so late cover results can be matched.
+    palette_album: Option<String>,
+    applied_theme: Option<(u32, u32)>,
 
     scan_status: Option<String>,
     message: Option<String>,
@@ -121,6 +136,8 @@ impl Utahime {
             view: View::Songs,
             drill: None,
             songs: Vec::new(),
+            favourites: Vec::new(),
+            favourite_ids: HashSet::new(),
             drill_tracks: Vec::new(),
             artists: Vec::new(),
             albums: Vec::new(),
@@ -140,6 +157,12 @@ impl Utahime {
             seek_ms: 0.0,
             volume: 1.0,
             last_seek: Instant::now() - Duration::from_secs(1),
+            lyrics: LyricsLoader::new(),
+            show_lyrics: false,
+            lyric_line: None,
+            palette: Palette::fallback(),
+            palette_album: None,
+            applied_theme: None,
             scan_status: None,
             message: None,
             notice: None,
@@ -156,6 +179,8 @@ impl Utahime {
             Ok(tracks) => self.songs = tracks,
             Err(error) => self.report(error.to_string()),
         }
+        self.favourites = self.index.favourites().unwrap_or_default();
+        self.favourite_ids = self.index.favourite_ids().unwrap_or_default();
         self.artists = self.index.artists().unwrap_or_default();
         self.albums = self.index.albums().unwrap_or_default();
         self.genres = self.index.genres().unwrap_or_default();
@@ -193,6 +218,8 @@ impl Utahime {
     fn base_tracks(&self) -> &[Track] {
         if self.drill.is_some() {
             &self.drill_tracks
+        } else if self.view == View::Favourites {
+            &self.favourites
         } else {
             &self.songs
         }
@@ -255,6 +282,9 @@ impl Utahime {
 
     fn start(&mut self, track: Track) {
         self.covers.request(&track.path);
+        self.lyrics.show(&track.path);
+        self.lyric_line = None;
+        self.select_palette(&track.album);
         self.now_playing = Some(track.clone());
         self.position_ms = 0;
         self.duration_ms = track.duration_ms;
@@ -263,6 +293,17 @@ impl Utahime {
         self.state = PlayerState::Playing;
         self.player.set_volume(self.volume);
         self.player.play(track.path);
+    }
+
+    /// Uses the cached palette for `album`, or the fallback until its cover is read.
+    fn select_palette(&mut self, album: &str) {
+        self.palette_album = Some(album.to_owned());
+        self.palette = self
+            .index
+            .palette(album)
+            .ok()
+            .flatten()
+            .unwrap_or_else(Palette::fallback);
     }
 
     fn advance(&mut self, auto: bool) {
@@ -274,6 +315,10 @@ impl Utahime {
             self.position_ms = 0;
             self.duration_ms = 0;
             self.seek_ms = 0.0;
+            self.lyrics.clear();
+            self.lyric_line = None;
+            self.palette = Palette::fallback();
+            self.palette_album = None;
         }
     }
 
@@ -311,6 +356,35 @@ impl Utahime {
     fn notify(&mut self, message: impl Into<String>) {
         self.notice = Some(message.into());
         self.message = None;
+    }
+
+    /// Flips the favourite mark, updating the icon before the worker confirms.
+    fn toggle_favourite(&mut self, track: TrackId, title: &str) {
+        let favourite = !self.favourite_ids.contains(&track.0);
+        if favourite {
+            self.favourite_ids.insert(track.0);
+            self.notify(format!("Added “{title}” to favourites"));
+        } else {
+            self.favourite_ids.remove(&track.0);
+            self.notify(format!("Removed “{title}” from favourites"));
+        }
+        self.library.set_favourite(track, favourite);
+    }
+
+    /// Applies palettes that finished loading with their covers.
+    fn accept_palettes(&mut self) {
+        for (path, palette) in self.covers.take_palettes() {
+            let Some(track) = self.now_playing.as_ref() else {
+                continue;
+            };
+            if track.path != path || self.palette_album.as_deref() != Some(&track.album) {
+                continue;
+            }
+            self.palette = palette;
+            if track.album != UNKNOWN_ALBUM {
+                self.library.save_palette(track.album.clone(), palette);
+            }
+        }
     }
 
     /// Drains player and library events. Never blocks.
@@ -361,7 +435,9 @@ impl Utahime {
                         ));
                     }
                 }
-                LibraryEvent::LibraryChanged | LibraryEvent::PlaylistsChanged => self.refresh(),
+                LibraryEvent::LibraryChanged
+                | LibraryEvent::PlaylistsChanged
+                | LibraryEvent::FavouritesChanged => self.refresh(),
                 LibraryEvent::FolderRemoved { path, removed } => {
                     self.scan_status = Some(format!(
                         "Removed {} ({} tracks)",
@@ -374,6 +450,21 @@ impl Utahime {
         }
 
         self.covers.poll();
+        self.accept_palettes();
+        self.lyrics.poll();
+    }
+
+    /// Applies day and night themes tinted by the current palette when it changes.
+    fn apply_theme(&mut self, ui: &mut Ui<'_>) {
+        let key = (self.palette.dominant.to_hex(), self.palette.accent.to_hex());
+        if self.applied_theme == Some(key) {
+            return;
+        }
+        ui.set_themes(
+            palette_theme(&self.palette, false),
+            palette_theme(&self.palette, true),
+        );
+        self.applied_theme = Some(key);
     }
 
     fn sidebar(&mut self, ui: &mut Ui<'_>) {
@@ -389,6 +480,13 @@ impl Utahime {
                 if ui
                     .sidebar_item(&mut self.view, View::Songs, "Songs")
                     .icon(IconName::Music)
+                    .clicked()
+                {
+                    self.close_group();
+                }
+                if ui
+                    .sidebar_item(&mut self.view, View::Favourites, "Favourites")
+                    .icon(IconName::Heart)
                     .clicked()
                 {
                     self.close_group();
@@ -459,6 +557,24 @@ impl Utahime {
                         .text_color(theme.accent)
                         .truncate();
                 }
+                let lyrics = ui
+                    .button("Lyrics")
+                    .icon(IconName::Highlight)
+                    .small()
+                    .ghost()
+                    .tooltip(if self.show_lyrics {
+                        "Hide the lyrics panel"
+                    } else {
+                        "Show the lyrics panel"
+                    });
+                let lyrics = if self.show_lyrics {
+                    lyrics.primary()
+                } else {
+                    lyrics
+                };
+                if lyrics.clicked() {
+                    self.show_lyrics = !self.show_lyrics;
+                }
                 if ui
                     .button("Add folder")
                     .icon(IconName::Plus)
@@ -493,6 +609,11 @@ impl Utahime {
                         let count = self.songs.len();
                         self.header(ui, "Songs", count, "Search songs");
                     }
+                    self.track_list(ui);
+                }
+                View::Favourites => {
+                    let count = self.favourites.len();
+                    self.header(ui, "Favourites", count, "Search favourites");
                     self.track_list(ui);
                 }
                 View::Artists => {
@@ -868,23 +989,31 @@ impl Utahime {
     fn track_list(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         if self.visible.is_empty() {
+            let no_music = self.songs.is_empty();
+            let favourites = self.view == View::Favourites && self.drill.is_none();
             ui.column()
                 .fill()
                 .items_center()
                 .justify_center()
                 .gap(8)
                 .children(|ui| {
-                    ui.icon(IconName::Music)
-                        .size(44)
-                        .text_color(theme.muted_foreground);
-                    ui.heading(if self.songs.is_empty() {
+                    ui.icon(if favourites {
+                        IconName::Heart
+                    } else {
+                        IconName::Music
+                    })
+                    .size(44)
+                    .text_color(theme.muted_foreground);
+                    ui.heading(if no_music {
                         "No music yet"
+                    } else if self.search.trim().is_empty() && favourites {
+                        "No favourites yet"
                     } else if self.search.trim().is_empty() {
                         "Nothing here"
                     } else {
                         "No matches"
                     });
-                    if self.songs.is_empty() {
+                    if no_music {
                         ui.text("Add a folder to start building your library.")
                             .muted();
                         if ui
@@ -898,6 +1027,9 @@ impl Utahime {
                                 FileDialog::open_folder().title("Add a music folder"),
                             );
                         }
+                    } else if favourites && self.search.trim().is_empty() {
+                        ui.text("Press the heart on a song to keep it here.")
+                            .muted();
                     }
                 });
             return;
@@ -917,10 +1049,12 @@ impl Utahime {
             _ => None,
         };
         let current_id = self.now_playing.as_ref().map(|track| track.id);
+        let favourite_ids = &self.favourite_ids;
         let selected = self.selected;
         let base = self.base_tracks();
         let visible = &self.visible;
         let mut hit: Option<(usize, bool)> = None;
+        let mut favourite: Option<(TrackId, String)> = None;
         let mut add: Option<(TrackId, String)> = None;
         let mut remove: Option<(TrackId, String)> = None;
         ui.list(visible.len())
@@ -930,6 +1064,7 @@ impl Utahime {
                 let base_index = visible[row];
                 let track = &base[base_index];
                 let is_current = current_id == Some(track.id);
+                let is_favourite = favourite_ids.contains(&track.id.0);
                 let is_selected = selected == Some(base_index);
                 let background = if is_current {
                     theme.background.mix(theme.accent, 0.16)
@@ -938,7 +1073,7 @@ impl Utahime {
                 } else {
                     theme.background
                 };
-                let ((play, add_clicked, remove_clicked), response) = ui
+                let ((play, favourite_clicked, add_clicked, remove_clicked), response) = ui
                     .row()
                     .fill()
                     .px(10)
@@ -980,6 +1115,26 @@ impl Utahime {
                             .muted()
                             .w(56)
                             .text_align(Align::End);
+                        let heart = ui
+                            .button(if is_favourite {
+                                "Remove from favourites"
+                            } else {
+                                "Add to favourites"
+                            })
+                            .icon(IconName::Heart)
+                            .small()
+                            .icon_only()
+                            .tooltip(if is_favourite {
+                                "Remove from favourites"
+                            } else {
+                                "Add to favourites"
+                            });
+                        let heart = if is_favourite {
+                            heart.primary()
+                        } else {
+                            heart.ghost()
+                        };
+                        let favourite_clicked = heart.clicked();
                         let play_clicked = ui
                             .button("Play")
                             .icon(IconName::Play)
@@ -1008,8 +1163,11 @@ impl Utahime {
                         } else {
                             false
                         };
-                        (play_clicked, add_clicked, remove_clicked)
+                        (play_clicked, favourite_clicked, add_clicked, remove_clicked)
                     });
+                if favourite_clicked {
+                    favourite = Some((track.id, track.title.clone()));
+                }
                 if add_clicked {
                     add = Some((track.id, track.title.clone()));
                 }
@@ -1023,6 +1181,9 @@ impl Utahime {
                 }
             });
 
+        if let Some((track, title)) = favourite {
+            self.toggle_favourite(track, &title);
+        }
         if let Some((track, title)) = add {
             match (target, target_name.as_deref()) {
                 (Some(playlist), Some(name)) => {
@@ -1045,6 +1206,144 @@ impl Utahime {
             } else {
                 self.selected = Some(base_index);
             }
+        }
+    }
+
+    /// The sidecar lyrics for the current track, with the active line highlighted.
+    fn lyrics_panel(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let track = self.now_playing.as_ref();
+        let title = track.map(|track| track.title.clone());
+        let artist = track.map(|track| track.artist.clone());
+        let loading = self.lyrics.loading();
+        let lyrics = self.lyrics.current();
+        let position_ms = self.position_ms;
+        let previous_line = self.lyric_line;
+        let mut hide = false;
+        let mut seek_to = None;
+        let mut active_line = None;
+
+        ui.column()
+            .w(310)
+            .h_fill()
+            .p(14)
+            .gap(10)
+            .bg(theme.muted)
+            .children(|ui| {
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.heading("Lyrics");
+                    ui.spacer();
+                    if ui
+                        .button("Hide lyrics")
+                        .icon(IconName::ChevronRight)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .tooltip("Hide the lyrics panel")
+                        .clicked()
+                    {
+                        hide = true;
+                    }
+                });
+
+                let (Some(title), Some(artist)) = (title.as_ref(), artist.as_ref()) else {
+                    ui.text("Nothing playing")
+                        .muted()
+                        .w_fill()
+                        .text_align(Align::Start);
+                    ui.text("Pick a song to see its lyrics.")
+                        .text_sm()
+                        .muted()
+                        .w_fill()
+                        .text_align(Align::Start);
+                    return;
+                };
+                ui.column().w_fill().gap(1).children(|ui| {
+                    ui.text(title).font_medium().w_fill().truncate();
+                    ui.text(artist).text_sm().muted().w_fill().truncate();
+                });
+
+                let Some(lyrics) = lyrics else {
+                    if loading {
+                        ui.text("Loading lyrics…").muted();
+                    } else {
+                        ui.text("No lyrics file next to this track.")
+                            .muted()
+                            .w_fill()
+                            .text_align(Align::Start);
+                        ui.text("Add a .lrc or .txt file with the same name as the song.")
+                            .text_sm()
+                            .muted()
+                            .w_fill()
+                            .text_align(Align::Start);
+                    }
+                    return;
+                };
+
+                if !lyrics.synced {
+                    ui.text("Unsynced lyrics")
+                        .text_sm()
+                        .muted()
+                        .w_fill()
+                        .text_align(Align::Start);
+                }
+                active_line = lyrics.line_at(position_ms);
+                let list = ui
+                    .list(lyrics.lines.len())
+                    .row_height(30)
+                    .fill()
+                    .show(|ui, row| {
+                        let line = &lyrics.lines[row];
+                        let is_active = active_line == Some(row);
+                        let (_, response) = ui
+                            .row()
+                            .fill()
+                            .px(6)
+                            .items_center()
+                            .rounded(4)
+                            .hover(|style| style.bg(theme.background.mix(theme.foreground, 0.05)))
+                            .children_with_response(|ui| {
+                                let text = ui
+                                    .text(if line.text.is_empty() {
+                                        " "
+                                    } else {
+                                        line.text.as_str()
+                                    })
+                                    .w_fill()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(if is_active {
+                                        theme.accent
+                                    } else {
+                                        theme.muted_foreground
+                                    });
+                                if is_active {
+                                    text.font_medium();
+                                }
+                            });
+                        if response.clicked() && lyrics.synced {
+                            seek_to = Some(line.at_ms);
+                        }
+                    });
+                if lyrics.synced
+                    && active_line != previous_line
+                    && let Some(active) = active_line
+                {
+                    ui.scroll_to_row(&list, active);
+                }
+            });
+
+        if hide {
+            self.show_lyrics = false;
+        }
+        if lyrics.is_some() {
+            self.lyric_line = active_line;
+        }
+        if let Some(position) = seek_to {
+            self.last_seek = Instant::now();
+            self.position_ms = position;
+            self.seek_ms = position as f64;
+            self.player.seek(position);
         }
     }
 
@@ -1209,6 +1508,7 @@ impl App for Utahime {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.wake.set(ui.waker());
         self.poll();
+        self.apply_theme(ui);
 
         if self.state == PlayerState::Playing {
             ui.request_repaint_after(Duration::from_millis(50));
@@ -1221,6 +1521,9 @@ impl App for Utahime {
             ui.row().fill().children(|ui| {
                 self.sidebar(ui);
                 self.content(ui);
+                if self.show_lyrics {
+                    self.lyrics_panel(ui);
+                }
             });
             ui.separator();
             self.transport(ui);
@@ -1229,6 +1532,33 @@ impl App for Utahime {
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.wake.set(app.waker());
+    }
+}
+
+/// Builds a CPUI theme for one appearance from a cover palette.
+fn palette_theme(palette: &Palette, dark: bool) -> Theme {
+    let colors = theme_colors(palette, dark);
+    let color = |hex: u32| Color::hex(hex);
+    let accent = color(colors.accent.to_hex());
+    let towards_text = color(colors.foreground.to_hex());
+    let base = if dark { Theme::dark() } else { Theme::light() };
+    Theme {
+        background: color(colors.background.to_hex()),
+        foreground: color(colors.foreground.to_hex()),
+        surface: color(colors.surface.to_hex()),
+        muted: color(colors.muted.to_hex()),
+        muted_foreground: color(colors.muted_foreground.to_hex()),
+        border: color(colors.border.to_hex()),
+        border_strong: color(colors.border.to_hex()).mix(towards_text, 0.25),
+        accent,
+        accent_hover: accent.mix(towards_text, 0.12),
+        accent_active: accent.mix(towards_text, 0.22),
+        accent_foreground: color(colors.accent_foreground.to_hex()),
+        secondary: color(colors.muted.to_hex()),
+        secondary_foreground: color(colors.foreground.to_hex()),
+        ring: accent.alpha(0.3),
+        selection: accent.alpha(0.22),
+        ..base
     }
 }
 
@@ -1304,4 +1634,62 @@ pub fn run() -> anyhow::Result<()> {
     let options = Options::new("Utahime").size(1100, 720).min_size(760, 480);
     cpui::run(options, Utahime::new()?).map_err(|error| anyhow::anyhow!(error))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_theme_follows_the_requested_appearance() {
+        let palette = Palette::fallback();
+        assert!(!palette_theme(&palette, false).is_dark());
+        assert!(palette_theme(&palette, true).is_dark());
+        let accent = theme_colors(&palette, false).accent;
+        assert_eq!(
+            palette_theme(&palette, false).accent,
+            Color::hex(accent.to_hex())
+        );
+    }
+
+    fn wait_for_lyrics(loader: &mut LyricsLoader) {
+        for _ in 0..200 {
+            loader.poll();
+            if !loader.loading() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("lyrics did not finish loading");
+    }
+
+    #[test]
+    fn lyrics_loader_reads_a_sidecar_off_the_ui_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = dir.path().join("Song.mp3");
+        std::fs::write(&audio, b"audio").expect("audio");
+        std::fs::write(dir.path().join("Song.lrc"), "[00:01.00]Hello\n").expect("lyrics");
+
+        let mut loader = LyricsLoader::new();
+        loader.show(&audio);
+        wait_for_lyrics(&mut loader);
+
+        let lyrics = loader.current().expect("loaded lyrics");
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines[0].text, "Hello");
+    }
+
+    #[test]
+    fn lyrics_loader_reports_a_track_without_lyrics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = dir.path().join("Song.mp3");
+        std::fs::write(&audio, b"audio").expect("audio");
+
+        let mut loader = LyricsLoader::new();
+        loader.show(&audio);
+        wait_for_lyrics(&mut loader);
+        assert!(loader.current().is_none());
+        loader.clear();
+        assert!(!loader.loading());
+    }
 }
