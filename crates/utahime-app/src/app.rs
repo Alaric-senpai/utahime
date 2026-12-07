@@ -100,10 +100,11 @@ pub struct Utahime {
     message: Option<String>,
     notice: Option<String>,
     confirm_delete: Option<i64>,
+    confirm_remove_folder: Option<PathBuf>,
 }
 
 impl Utahime {
-    /// Opens the index, starts the background workers, and restores the saved queue.
+    /// Opens the index and starts the background workers.
     pub fn new() -> anyhow::Result<Self> {
         let db_path = database_path()?;
         let index = Library::open(&db_path)
@@ -143,6 +144,7 @@ impl Utahime {
             message: None,
             notice: None,
             confirm_delete: None,
+            confirm_remove_folder: None,
         };
         app.refresh();
         Ok(app)
@@ -569,9 +571,11 @@ impl Utahime {
                         let count = self.folders.len();
                         self.header(ui, "Folders", count, "");
                         let folders = self.folders.clone();
+                        let confirming = self.confirm_remove_folder.clone();
                         let mut open = None;
+                        let mut remove = None;
                         ui.list(folders.len())
-                            .row_height(38)
+                            .row_height(46)
                             .fill()
                             .show(|ui, row| {
                                 let path = &folders[row];
@@ -580,12 +584,58 @@ impl Utahime {
                                     .parent()
                                     .map(|parent| parent.display().to_string())
                                     .unwrap_or_default();
-                                if group_row(ui, &theme, IconName::Folder, &name, &parent) {
+                                let confirming_this = confirming.as_ref() == Some(path);
+                                let (remove_clicked, response) = ui
+                                    .row()
+                                    .fill()
+                                    .px(10)
+                                    .gap(10)
+                                    .items_center()
+                                    .rounded(6)
+                                    .hover(|style| {
+                                        style.bg(theme.background.mix(theme.foreground, 0.05))
+                                    })
+                                    .children_with_response(|ui| {
+                                        ui.icon(IconName::Folder)
+                                            .size(18)
+                                            .text_color(theme.muted_foreground);
+                                        ui.column().w_fill().gap(1).children(|ui| {
+                                            ui.text(&name).w_fill().truncate().font_medium();
+                                            ui.text(&parent).text_sm().muted().w_fill().truncate();
+                                        });
+                                        ui.button("Remove folder")
+                                            .icon(IconName::Trash)
+                                            .small()
+                                            .ghost()
+                                            .icon_only()
+                                            .tooltip(if confirming_this {
+                                                "Press again to remove it from the library"
+                                            } else {
+                                                "Remove this folder from the library"
+                                            })
+                                            .clicked()
+                                    });
+                                if remove_clicked {
+                                    remove = Some(path.clone());
+                                } else if response.clicked() || response.double_clicked() {
                                     open = Some(Group::Folder(path.clone()));
                                 }
                             });
                         if let Some(group) = open {
                             self.open_group(group);
+                        }
+                        if let Some(path) = remove {
+                            if self.confirm_remove_folder.as_ref() == Some(&path) {
+                                self.library.remove_folder(path);
+                                self.confirm_remove_folder = None;
+                                self.notify("Removing the folder from the library…");
+                            } else {
+                                self.confirm_remove_folder = Some(path);
+                                self.notify(
+                                    "Press the bin again to remove the folder from the library. \
+                                     Files stay on disk.",
+                                );
+                            }
                         }
                     }
                 }
