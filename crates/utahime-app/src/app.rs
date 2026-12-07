@@ -1,0 +1,981 @@
+//! The CPUI interface: browsing, queue control, and the playback bar.
+//!
+//! The UI thread only reads the SQLite index and talks to background threads through channels.
+//! Scanning and cover decoding happen elsewhere; playback runs on the audio thread.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use cpui::{Align, App, AppControl, FileDialog, IconName, Options, Ui, Waker};
+use utahime_audio::{Player, PlayerEvent, PlayerState};
+use utahime_core::{Queue, Repeat, Track, format_duration};
+use utahime_library::{Library, LibraryEvent, LibraryHandle, Wake};
+
+use crate::covers::CoverLoader;
+
+/// A sidebar destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Songs,
+    Artists,
+    Albums,
+    Genres,
+    Folders,
+}
+
+/// A group opened from one of the browse pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Group {
+    Artist(String),
+    Album(String),
+    Genre(String),
+    Folder(PathBuf),
+}
+
+/// Wakes the CPUI event loop from the library thread.
+#[derive(Default)]
+struct WakeHandle {
+    waker: Mutex<Option<Waker>>,
+}
+
+impl WakeHandle {
+    fn set(&self, waker: Waker) {
+        let mut slot = self.waker.lock().unwrap_or_else(|error| error.into_inner());
+        *slot = Some(waker);
+    }
+}
+
+impl Wake for WakeHandle {
+    fn wake(&self) {
+        let slot = self.waker.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(waker) = slot.as_ref() {
+            waker.wake();
+        }
+    }
+}
+
+/// The application state.
+pub struct Utahime {
+    player: Player,
+    library: LibraryHandle,
+    index: Library,
+    wake: Arc<WakeHandle>,
+    covers: CoverLoader,
+
+    view: View,
+    drill: Option<Group>,
+    songs: Vec<Track>,
+    drill_tracks: Vec<Track>,
+    artists: Vec<String>,
+    albums: Vec<String>,
+    genres: Vec<String>,
+    folders: Vec<PathBuf>,
+    search: String,
+    /// Indices into the active list that match the search.
+    visible: Vec<usize>,
+    selected: Option<usize>,
+
+    queue: Queue,
+    now_playing: Option<Track>,
+    state: PlayerState,
+    position_ms: u64,
+    duration_ms: u64,
+    seek_ms: f64,
+    volume: f32,
+    last_seek: Instant,
+
+    scan_status: Option<String>,
+    message: Option<String>,
+}
+
+impl Utahime {
+    /// Opens the index, starts the background workers, and restores the saved queue.
+    pub fn new() -> anyhow::Result<Self> {
+        let db_path = database_path()?;
+        let index = Library::open(&db_path)
+            .with_context(|| format!("could not open the library at {}", db_path.display()))?;
+        let wake = Arc::new(WakeHandle::default());
+        let library = LibraryHandle::spawn(db_path, wake.clone())
+            .context("could not start the library worker")?;
+        let mut app = Self {
+            player: Player::spawn(),
+            library,
+            index,
+            wake,
+            covers: CoverLoader::new(),
+            view: View::Songs,
+            drill: None,
+            songs: Vec::new(),
+            drill_tracks: Vec::new(),
+            artists: Vec::new(),
+            albums: Vec::new(),
+            genres: Vec::new(),
+            folders: Vec::new(),
+            search: String::new(),
+            visible: Vec::new(),
+            selected: None,
+            queue: Queue::empty(),
+            now_playing: None,
+            state: PlayerState::Stopped,
+            position_ms: 0,
+            duration_ms: 0,
+            seek_ms: 0.0,
+            volume: 1.0,
+            last_seek: Instant::now() - Duration::from_secs(1),
+            scan_status: None,
+            message: None,
+        };
+        app.refresh();
+        Ok(app)
+    }
+
+    /// Reloads browse data from the index. Runs after a scan or a removal.
+    fn refresh(&mut self) {
+        match self.index.all_tracks() {
+            Ok(tracks) => self.songs = tracks,
+            Err(error) => self.report(error.to_string()),
+        }
+        self.artists = self.index.artists().unwrap_or_default();
+        self.albums = self.index.albums().unwrap_or_default();
+        self.genres = self.index.genres().unwrap_or_default();
+        self.folders = self.index.folders().unwrap_or_default();
+        self.reload_drill();
+        self.rebuild_visible();
+    }
+
+    fn reload_drill(&mut self) {
+        self.drill_tracks.clear();
+        let Some(group) = self.drill.clone() else {
+            return;
+        };
+        let result = match group {
+            Group::Artist(name) => self.index.tracks_by_artist(&name),
+            Group::Album(name) => self.index.tracks_by_album(&name),
+            Group::Genre(name) => self.index.tracks_by_genre(&name),
+            Group::Folder(path) => self.index.tracks_in_folder(&path),
+        };
+        match result {
+            Ok(tracks) => self.drill_tracks = tracks,
+            Err(error) => self.report(error.to_string()),
+        }
+    }
+
+    fn base_tracks(&self) -> &[Track] {
+        if self.drill.is_some() {
+            &self.drill_tracks
+        } else {
+            &self.songs
+        }
+    }
+
+    /// Recomputes which rows match the search box.
+    fn rebuild_visible(&mut self) {
+        let needle = self.search.trim().to_lowercase();
+        let mut visible = Vec::new();
+        for (index, track) in self.base_tracks().iter().enumerate() {
+            let matches = needle.is_empty()
+                || track.title.to_lowercase().contains(&needle)
+                || track.artist.to_lowercase().contains(&needle)
+                || track.album.to_lowercase().contains(&needle);
+            if matches {
+                visible.push(index);
+            }
+        }
+        self.visible = visible;
+        self.selected = None;
+    }
+
+    fn open_group(&mut self, group: Group) {
+        self.drill = Some(group);
+        self.search.clear();
+        self.reload_drill();
+        self.rebuild_visible();
+    }
+
+    fn close_group(&mut self) {
+        self.drill = None;
+        self.search.clear();
+        self.drill_tracks.clear();
+        self.rebuild_visible();
+    }
+
+    /// Plays the row at `base_index` from the currently visible list.
+    fn play_base_index(&mut self, base_index: usize) {
+        let Some(position) = self.visible.iter().position(|&index| index == base_index) else {
+            return;
+        };
+        let tracks: Vec<Track> = self
+            .visible
+            .iter()
+            .filter_map(|&index| self.base_tracks().get(index).cloned())
+            .collect();
+        if tracks.is_empty() {
+            return;
+        }
+        self.queue.reset(tracks, position);
+        self.start_current();
+    }
+
+    fn start_current(&mut self) {
+        if let Some(track) = self.queue.current().cloned() {
+            self.start(track);
+        }
+    }
+
+    fn start(&mut self, track: Track) {
+        self.covers.request(&track.path);
+        self.now_playing = Some(track.clone());
+        self.position_ms = 0;
+        self.duration_ms = track.duration_ms;
+        self.seek_ms = 0.0;
+        self.last_seek = Instant::now() - Duration::from_secs(1);
+        self.state = PlayerState::Playing;
+        self.player.set_volume(self.volume);
+        self.player.play(track.path);
+    }
+
+    fn advance(&mut self, auto: bool) {
+        if let Some(track) = self.queue.next(auto).cloned() {
+            self.start(track);
+        } else {
+            self.now_playing = None;
+            self.state = PlayerState::Stopped;
+            self.position_ms = 0;
+            self.duration_ms = 0;
+            self.seek_ms = 0.0;
+        }
+    }
+
+    fn go_back(&mut self) {
+        if let Some(track) = self.queue.prev().cloned() {
+            self.start(track);
+        }
+    }
+
+    fn toggle(&mut self) {
+        match self.state {
+            PlayerState::Playing => {
+                self.player.pause();
+                self.state = PlayerState::Paused;
+            }
+            PlayerState::Paused => {
+                self.player.resume();
+                self.state = PlayerState::Playing;
+            }
+            PlayerState::Stopped => {
+                if self.now_playing.is_some() {
+                    self.start_current();
+                } else if let Some(track) = self.queue.current().cloned() {
+                    self.start(track);
+                }
+            }
+        }
+    }
+
+    fn report(&mut self, message: impl Into<String>) {
+        self.message = Some(message.into());
+    }
+
+    /// Drains player and library events. Never blocks.
+    fn poll(&mut self) {
+        for event in self.player.drain() {
+            match event {
+                PlayerEvent::TrackStarted { duration_ms, .. } => {
+                    if duration_ms > 0 {
+                        self.duration_ms = duration_ms;
+                    }
+                }
+                PlayerEvent::TrackEnded { .. } => self.advance(true),
+                PlayerEvent::PositionChanged {
+                    position_ms,
+                    duration_ms,
+                } => {
+                    self.position_ms = position_ms;
+                    if duration_ms > 0 {
+                        self.duration_ms = duration_ms;
+                    }
+                    if self.last_seek.elapsed() > Duration::from_millis(250) {
+                        self.seek_ms = position_ms as f64;
+                    }
+                }
+                PlayerEvent::StateChanged(state) => self.state = state,
+                PlayerEvent::VolumeChanged(value) => {
+                    self.volume = f32::from(value) / 1_000.0;
+                }
+                PlayerEvent::Error(error) => self.report(error),
+            }
+        }
+
+        for event in self.library.drain() {
+            match event {
+                LibraryEvent::ScanStarted(root) => {
+                    self.message = None;
+                    self.scan_status = Some(format!("Scanning {}…", display_name(&root)));
+                }
+                LibraryEvent::ScanFinished { report, error } => {
+                    if let Some(error) = error {
+                        self.scan_status = None;
+                        self.report(error);
+                    } else {
+                        self.scan_status = Some(format!(
+                            "{} files · {} new · {} updated · {} removed",
+                            report.files, report.added, report.updated, report.removed
+                        ));
+                    }
+                }
+                LibraryEvent::LibraryChanged => self.refresh(),
+                LibraryEvent::FolderRemoved { path, removed } => {
+                    self.scan_status = Some(format!(
+                        "Removed {} ({} tracks)",
+                        display_name(&path),
+                        removed
+                    ));
+                }
+                LibraryEvent::Error(error) => self.report(error),
+            }
+        }
+
+        self.covers.poll();
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.column()
+            .w(188)
+            .h_fill()
+            .p(8)
+            .gap(2)
+            .bg(theme.muted)
+            .children(|ui| {
+                ui.sidebar_label("Library");
+                if ui
+                    .sidebar_item(&mut self.view, View::Songs, "Songs")
+                    .icon(IconName::Music)
+                    .clicked()
+                {
+                    self.close_group();
+                }
+                if ui
+                    .sidebar_item(&mut self.view, View::Artists, "Artists")
+                    .icon(IconName::User)
+                    .clicked()
+                {
+                    self.close_group();
+                }
+                if ui
+                    .sidebar_item(&mut self.view, View::Albums, "Albums")
+                    .icon(IconName::Headphones)
+                    .clicked()
+                {
+                    self.close_group();
+                }
+                if ui
+                    .sidebar_item(&mut self.view, View::Genres, "Genres")
+                    .icon(IconName::Tag)
+                    .clicked()
+                {
+                    self.close_group();
+                }
+                if ui
+                    .sidebar_item(&mut self.view, View::Folders, "Folders")
+                    .icon(IconName::Folder)
+                    .clicked()
+                {
+                    self.close_group();
+                }
+                ui.spacer();
+                ui.text("Local files only").text_sm().muted();
+            });
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(10)
+            .gap(12)
+            .items_center()
+            .children(|ui| {
+                ui.heading("Utahime");
+                if let Some(status) = &self.scan_status {
+                    ui.text(status).text_sm().muted().truncate();
+                }
+                ui.spacer();
+                if let Some(message) = &self.message {
+                    ui.text(message)
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .truncate();
+                }
+                if ui
+                    .button("Add folder")
+                    .icon(IconName::Plus)
+                    .primary()
+                    .clicked()
+                {
+                    ui.show_file_dialog(
+                        "add-folder",
+                        FileDialog::open_folder().title("Add a music folder"),
+                    );
+                }
+            });
+        if let Some(paths) = ui.file_dialog_result("add-folder") {
+            for path in paths {
+                self.library.scan(path.clone());
+            }
+            self.message = None;
+        }
+    }
+
+    fn content(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.column()
+            .fill()
+            .p(16)
+            .gap(12)
+            .children(|ui| match self.view {
+                View::Songs => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Songs");
+                    } else {
+                        let count = self.songs.len();
+                        self.header(ui, "Songs", count, "Search songs");
+                    }
+                    self.track_list(ui);
+                }
+                View::Artists => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Artists");
+                        self.track_list(ui);
+                    } else {
+                        let count = self.artists.len();
+                        self.header(ui, "Artists", count, "");
+                        let names = self.artists.clone();
+                        let mut open = None;
+                        ui.list(names.len()).row_height(38).fill().show(|ui, row| {
+                            let name = &names[row];
+                            if group_row(ui, &theme, IconName::User, name, "") {
+                                open = Some(Group::Artist(name.clone()));
+                            }
+                        });
+                        if let Some(group) = open {
+                            self.open_group(group);
+                        }
+                    }
+                }
+                View::Albums => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Albums");
+                        self.track_list(ui);
+                    } else {
+                        let count = self.albums.len();
+                        self.header(ui, "Albums", count, "");
+                        let names = self.albums.clone();
+                        let mut open = None;
+                        ui.list(names.len()).row_height(38).fill().show(|ui, row| {
+                            let name = &names[row];
+                            if group_row(ui, &theme, IconName::Headphones, name, "") {
+                                open = Some(Group::Album(name.clone()));
+                            }
+                        });
+                        if let Some(group) = open {
+                            self.open_group(group);
+                        }
+                    }
+                }
+                View::Genres => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Genres");
+                        self.track_list(ui);
+                    } else {
+                        let count = self.genres.len();
+                        self.header(ui, "Genres", count, "");
+                        let names = self.genres.clone();
+                        let mut open = None;
+                        ui.list(names.len()).row_height(38).fill().show(|ui, row| {
+                            let name = &names[row];
+                            if group_row(ui, &theme, IconName::Tag, name, "") {
+                                open = Some(Group::Genre(name.clone()));
+                            }
+                        });
+                        if let Some(group) = open {
+                            self.open_group(group);
+                        }
+                    }
+                }
+                View::Folders => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Folders");
+                        self.track_list(ui);
+                    } else {
+                        let count = self.folders.len();
+                        self.header(ui, "Folders", count, "");
+                        let folders = self.folders.clone();
+                        let mut open = None;
+                        ui.list(folders.len())
+                            .row_height(38)
+                            .fill()
+                            .show(|ui, row| {
+                                let path = &folders[row];
+                                let name = display_name(path);
+                                let parent = path
+                                    .parent()
+                                    .map(|parent| parent.display().to_string())
+                                    .unwrap_or_default();
+                                if group_row(ui, &theme, IconName::Folder, &name, &parent) {
+                                    open = Some(Group::Folder(path.clone()));
+                                }
+                            });
+                        if let Some(group) = open {
+                            self.open_group(group);
+                        }
+                    }
+                }
+            });
+    }
+
+    fn header(&mut self, ui: &mut Ui<'_>, title: &str, count: usize, search_hint: &str) {
+        ui.row().w_fill().gap(12).items_center().children(|ui| {
+            ui.heading(title);
+            ui.text(count_label(count)).text_sm().muted();
+            ui.spacer();
+            if !search_hint.is_empty()
+                && ui
+                    .text_input(&mut self.search)
+                    .placeholder(search_hint)
+                    .w(240)
+                    .changed()
+            {
+                self.rebuild_visible();
+            }
+        });
+        if self.visible.is_empty() && !self.songs.is_empty() && !self.search.trim().is_empty() {
+            ui.text("No tracks match the search.").muted();
+        }
+    }
+
+    fn drill_header(&mut self, ui: &mut Ui<'_>, fallback: &str) {
+        let title = match &self.drill {
+            Some(Group::Artist(name)) | Some(Group::Album(name)) | Some(Group::Genre(name)) => {
+                name.clone()
+            }
+            Some(Group::Folder(path)) => display_name(path),
+            None => fallback.to_owned(),
+        };
+        let section = match &self.drill {
+            Some(Group::Artist(_)) => "Artists",
+            Some(Group::Album(_)) => "Albums",
+            Some(Group::Genre(_)) => "Genres",
+            Some(Group::Folder(_)) => "Folders",
+            None => fallback,
+        };
+        ui.row().w_fill().gap(12).items_center().children(|ui| {
+            if ui
+                .button(section)
+                .icon(IconName::ChevronLeft)
+                .ghost()
+                .clicked()
+            {
+                self.close_group();
+            }
+            ui.heading(&title);
+            let count = self.drill_tracks.len();
+            ui.text(count_label(count)).text_sm().muted();
+            ui.spacer();
+            if ui
+                .button("Play all")
+                .icon(IconName::Play)
+                .primary()
+                .clicked()
+            {
+                self.close_search_and_play_all();
+            }
+        });
+    }
+
+    fn close_search_and_play_all(&mut self) {
+        self.search.clear();
+        self.rebuild_visible();
+        if let Some(&first) = self.visible.first() {
+            self.play_base_index(first);
+        }
+    }
+
+    /// Draws the active track list and applies clicks after the rows are declared.
+    fn track_list(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        if self.visible.is_empty() {
+            ui.column()
+                .fill()
+                .items_center()
+                .justify_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.icon(IconName::Music)
+                        .size(44)
+                        .text_color(theme.muted_foreground);
+                    ui.heading(if self.songs.is_empty() {
+                        "No music yet"
+                    } else if self.search.trim().is_empty() {
+                        "Nothing here"
+                    } else {
+                        "No matches"
+                    });
+                    if self.songs.is_empty() {
+                        ui.text("Add a folder to start building your library.")
+                            .muted();
+                        if ui
+                            .button("Add folder")
+                            .icon(IconName::Plus)
+                            .primary()
+                            .clicked()
+                        {
+                            ui.show_file_dialog(
+                                "add-folder",
+                                FileDialog::open_folder().title("Add a music folder"),
+                            );
+                        }
+                    }
+                });
+            return;
+        }
+
+        let current_id = self.now_playing.as_ref().map(|track| track.id);
+        let selected = self.selected;
+        let base = self.base_tracks();
+        let visible = &self.visible;
+        let mut hit: Option<(usize, bool)> = None;
+        ui.list(visible.len())
+            .row_height(44)
+            .fill()
+            .show(|ui, row| {
+                let base_index = visible[row];
+                let track = &base[base_index];
+                let is_current = current_id == Some(track.id);
+                let is_selected = selected == Some(base_index);
+                let background = if is_current {
+                    theme.background.mix(theme.accent, 0.16)
+                } else if is_selected {
+                    theme.background.mix(theme.accent, 0.09)
+                } else {
+                    theme.background
+                };
+                let (play, response) = ui
+                    .row()
+                    .fill()
+                    .px(10)
+                    .gap(10)
+                    .items_center()
+                    .rounded(6)
+                    .bg(background)
+                    .hover(|style| style.bg(theme.background.mix(theme.foreground, 0.05)))
+                    .children_with_response(|ui| {
+                        ui.icon(if is_current {
+                            IconName::Volume
+                        } else {
+                            IconName::Music
+                        })
+                        .size(18)
+                        .text_color(if is_current {
+                            theme.accent
+                        } else {
+                            theme.muted_foreground
+                        });
+                        ui.column().w_fill().gap(1).children(|ui| {
+                            ui.text(&track.title)
+                                .w_fill()
+                                .truncate()
+                                .font_medium()
+                                .text_color(if is_current {
+                                    theme.accent
+                                } else {
+                                    theme.foreground
+                                });
+                            ui.text(format_args!("{} · {}", track.artist, track.album))
+                                .text_sm()
+                                .muted()
+                                .w_fill()
+                                .truncate();
+                        });
+                        ui.text(format_duration(track.duration_ms))
+                            .text_sm()
+                            .muted()
+                            .w(56)
+                            .text_align(Align::End);
+                        ui.button("Play")
+                            .icon(IconName::Play)
+                            .small()
+                            .ghost()
+                            .icon_only()
+                            .tooltip("Play from here")
+                            .clicked()
+                    });
+                if play || response.double_clicked() {
+                    hit = Some((base_index, true));
+                } else if response.clicked() {
+                    hit = Some((base_index, false));
+                }
+            });
+
+        if let Some((base_index, play)) = hit {
+            if play {
+                self.play_base_index(base_index);
+            } else {
+                self.selected = Some(base_index);
+            }
+        }
+    }
+
+    fn transport(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(10)
+            .gap(14)
+            .items_center()
+            .bg(theme.surface)
+            .children(|ui| {
+                let cover = self
+                    .now_playing
+                    .as_ref()
+                    .and_then(|track| self.covers.get(&track.path));
+                if let Some(bitmap) = cover {
+                    ui.image(bitmap).size(56, 56);
+                } else {
+                    ui.column()
+                        .size(56, 56)
+                        .bg(theme.muted)
+                        .rounded(8)
+                        .items_center()
+                        .justify_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Music)
+                                .size(24)
+                                .text_color(theme.muted_foreground);
+                        });
+                }
+
+                ui.column().w(200).gap(2).children(|ui| {
+                    match &self.now_playing {
+                        Some(track) => {
+                            ui.text(&track.title).font_medium().truncate();
+                            ui.text(&track.artist).text_sm().muted().truncate();
+                        }
+                        None => {
+                            ui.text("Nothing playing").font_medium();
+                            ui.text("Pick a song to begin").text_sm().muted();
+                        }
+                    };
+                });
+
+                ui.row().gap(4).items_center().children(|ui| {
+                    let shuffle = ui
+                        .button("Shuffle")
+                        .icon(IconName::Shuffle)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .tooltip(if self.queue.shuffle() {
+                            "Shuffle on"
+                        } else {
+                            "Shuffle off"
+                        });
+                    let shuffle = if self.queue.shuffle() {
+                        shuffle.primary()
+                    } else {
+                        shuffle
+                    };
+                    if shuffle.clicked() {
+                        self.queue.toggle_shuffle();
+                    }
+
+                    if ui
+                        .button("Previous")
+                        .icon(IconName::SkipBack)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .tooltip("Previous")
+                        .clicked()
+                    {
+                        self.go_back();
+                    }
+
+                    let play_icon = if self.state == PlayerState::Playing {
+                        IconName::Pause
+                    } else {
+                        IconName::Play
+                    };
+                    let play_label = if self.state == PlayerState::Playing {
+                        "Pause"
+                    } else {
+                        "Play"
+                    };
+                    if ui
+                        .button(play_label)
+                        .icon(play_icon)
+                        .primary()
+                        .icon_only()
+                        .tooltip(play_label)
+                        .clicked()
+                    {
+                        self.toggle();
+                    }
+
+                    if ui
+                        .button("Next")
+                        .icon(IconName::SkipForward)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .tooltip("Next")
+                        .clicked()
+                    {
+                        self.advance(false);
+                    }
+
+                    let repeat = ui
+                        .button(self.queue.repeat().label())
+                        .icon(IconName::Repeat)
+                        .small()
+                        .ghost();
+                    let repeat = if self.queue.repeat() == Repeat::Off {
+                        repeat
+                    } else {
+                        repeat.primary()
+                    };
+                    if repeat.clicked() {
+                        self.queue.cycle_repeat();
+                    }
+                });
+
+                let duration = self.duration_ms;
+                ui.column().fill().gap(2).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(format_duration(self.position_ms))
+                            .text_sm()
+                            .muted()
+                            .w(40)
+                            .text_align(Align::End);
+                        if ui
+                            .slider(&mut self.seek_ms, 0.0..=duration.max(1) as f64)
+                            .changed()
+                            && duration > 0
+                        {
+                            self.last_seek = Instant::now();
+                            self.position_ms = self.seek_ms.max(0.0).round() as u64;
+                            self.player.seek(self.position_ms);
+                        }
+                        ui.text(format_duration(duration)).text_sm().muted().w(40);
+                    });
+                });
+
+                ui.row().gap(6).items_center().children(|ui| {
+                    ui.icon(IconName::Volume)
+                        .size(16)
+                        .text_color(theme.muted_foreground);
+                    if ui.slider(&mut self.volume, 0.0..=1.0).w(90).changed() {
+                        self.player.set_volume(self.volume);
+                    }
+                });
+            });
+    }
+}
+
+impl App for Utahime {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.wake.set(ui.waker());
+        self.poll();
+
+        if self.state == PlayerState::Playing {
+            ui.request_repaint_after(Duration::from_millis(50));
+        }
+
+        let theme = ui.theme();
+        ui.column().fill().bg(theme.background).children(|ui| {
+            self.top_bar(ui);
+            ui.separator();
+            ui.row().fill().children(|ui| {
+                self.sidebar(ui);
+                self.content(ui);
+            });
+            ui.separator();
+            self.transport(ui);
+        });
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        self.wake.set(app.waker());
+    }
+}
+
+/// Draws one row of a group list and reports whether it was activated.
+fn group_row(
+    ui: &mut Ui<'_>,
+    theme: &cpui::Theme,
+    icon: IconName,
+    name: &str,
+    subtitle: &str,
+) -> bool {
+    let (_, response) = ui
+        .row()
+        .fill()
+        .px(10)
+        .gap(10)
+        .items_center()
+        .rounded(6)
+        .hover(|style| style.bg(theme.background.mix(theme.foreground, 0.05)))
+        .children_with_response(|ui| {
+            ui.icon(icon).size(18).text_color(theme.muted_foreground);
+            ui.column().w_fill().gap(1).children(|ui| {
+                ui.text(name).w_fill().truncate().font_medium();
+                if !subtitle.is_empty() {
+                    ui.text(subtitle).text_sm().muted().w_fill().truncate();
+                }
+            });
+            ui.icon(IconName::ChevronRight)
+                .size(16)
+                .text_color(theme.muted_foreground);
+        });
+    response.clicked() || response.double_clicked()
+}
+
+fn count_label(count: usize) -> String {
+    match count {
+        1 => "1 track".to_owned(),
+        _ => format!("{count} tracks"),
+    }
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// The library lives in the user's data directory.
+///
+/// The first release targets Linux, where `XDG_DATA_HOME` or `~/.local/share` is the convention.
+/// A platform directory API can replace this when other platforms are supported.
+fn database_path() -> anyhow::Result<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(std::env::temp_dir);
+    let directory = base.join("utahime");
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("could not create {}", directory.display()))?;
+    Ok(directory.join("library.db"))
+}
+
+/// Builds the window options and runs the app.
+pub fn run() -> anyhow::Result<()> {
+    let options = Options::new("Utahime").size(1100, 720).min_size(760, 480);
+    cpui::run(options, Utahime::new()?).map_err(|error| anyhow::anyhow!(error))?;
+    Ok(())
+}

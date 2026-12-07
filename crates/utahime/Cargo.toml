@@ -9,3 +9,4 @@ description = "A fast, low-memory local music player"
 [dependencies]
 utahime-app = { path = "../utahime-app" }
 anyhow.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
