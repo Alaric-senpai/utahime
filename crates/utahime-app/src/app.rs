@@ -46,6 +46,17 @@ enum Group {
     Folder(PathBuf),
 }
 
+/// The height of one lyric row, used to compute the scroll target.
+const LYRIC_ROW_HEIGHT: f32 = 30.0;
+
+/// An in-flight eased scroll of the lyrics list.
+#[derive(Debug, Clone, Copy)]
+struct LyricScroll {
+    from: f32,
+    to: f32,
+    started: Instant,
+}
+
 /// Wakes the CPUI event loop from the library thread.
 #[derive(Default)]
 struct WakeHandle {
@@ -107,6 +118,8 @@ pub struct Utahime {
     show_lyrics: bool,
     /// The line that was highlighted last frame, used to scroll only on a change.
     lyric_line: Option<usize>,
+    /// The eased scroll in progress, if any.
+    lyric_scroll: Option<LyricScroll>,
     palette: Palette,
     /// The album the palette belongs to, so late cover results can be matched.
     palette_album: Option<String>,
@@ -166,6 +179,7 @@ impl Utahime {
             lyrics: LyricsLoader::new(),
             show_lyrics: false,
             lyric_line: None,
+            lyric_scroll: None,
             palette: Palette::fallback(),
             palette_album: None,
             applied_theme: None,
@@ -293,6 +307,7 @@ impl Utahime {
         self.covers.request(&track.path);
         self.lyrics.show(&track.path);
         self.lyric_line = None;
+        self.lyric_scroll = None;
         self.select_palette(&track.album);
         self.now_playing = Some(track.clone());
         self.pending_notification = Some(track.clone());
@@ -327,6 +342,7 @@ impl Utahime {
             self.seek_ms = 0.0;
             self.lyrics.clear();
             self.lyric_line = None;
+            self.lyric_scroll = None;
             self.palette = Palette::fallback();
             self.palette_album = None;
             self.pending_notification = None;
@@ -621,6 +637,7 @@ impl Utahime {
                     self.show_lyrics = !self.show_lyrics;
                     if self.show_lyrics {
                         self.lyric_line = None;
+                        self.lyric_scroll = None;
                     }
                 }
                 if ui
@@ -1338,11 +1355,18 @@ impl Utahime {
                 active_line = lyrics.line_at(position_ms);
                 let list = ui
                     .list(lyrics.lines.len())
-                    .row_height(30)
+                    .row_height(LYRIC_ROW_HEIGHT)
                     .fill()
                     .show(|ui, row| {
                         let line = &lyrics.lines[row];
                         let is_active = active_line == Some(row);
+                        let emphasis = if lyrics.synced {
+                            ui.animate(("lyric", row), lyric_emphasis(active_line, row))
+                        } else {
+                            0.0
+                        };
+                        let color = theme.muted_foreground.mix(theme.foreground, emphasis);
+                        let size = theme.font_size_sm + emphasis * 2.0;
                         let (_, response) = ui
                             .row()
                             .fill()
@@ -1351,39 +1375,78 @@ impl Utahime {
                             .rounded(4)
                             .hover(|style| style.bg(theme.background.mix(theme.foreground, 0.05)))
                             .children_with_response(|ui| {
-                                let text = ui
-                                    .text(if line.text.is_empty() {
-                                        " "
-                                    } else {
-                                        line.text.as_str()
+                                if is_active && lyrics.synced && !line.words.is_empty() {
+                                    let current = lyrics.word_at(row, position_ms);
+                                    ui.rich_text::<()>(|text| {
+                                        for (index, word) in line.words.iter().enumerate() {
+                                            let sung =
+                                                current.is_some_and(|current| index <= current);
+                                            let run = text.text(word.text.as_str());
+                                            if sung {
+                                                run.text_color(theme.foreground)
+                                                    .font_bold()
+                                                    .bg(theme.accent.alpha(0.16));
+                                            } else {
+                                                run.text_color(theme.muted_foreground);
+                                            }
+                                        }
                                     })
                                     .w_fill()
                                     .truncate()
-                                    .text_sm()
-                                    .text_color(if is_active {
-                                        theme.accent
-                                    } else {
-                                        theme.muted_foreground
-                                    });
-                                if is_active {
-                                    text.font_medium();
+                                    .text_size(size)
+                                    .text_color(color);
+                                } else {
+                                    let text = ui
+                                        .text(if line.text.is_empty() {
+                                            " "
+                                        } else {
+                                            line.text.as_str()
+                                        })
+                                        .w_fill()
+                                        .truncate()
+                                        .text_size(size)
+                                        .text_color(color);
+                                    if is_active {
+                                        text.font_medium();
+                                    }
                                 }
                             });
                         if response.clicked() && lyrics.synced {
                             seek_to = Some(line.at_ms);
                         }
                     });
+
                 if lyrics.synced
                     && active_line != previous_line
                     && let Some(active) = active_line
                 {
-                    ui.scroll_to_row(&list, active);
+                    if theme.motion <= 0.0 {
+                        ui.scroll_to_row(&list, active);
+                        self.lyric_scroll = None;
+                    } else {
+                        self.lyric_scroll = Some(LyricScroll {
+                            from: ui.scroll_offset(&list),
+                            to: lyric_scroll_target(active),
+                            started: Instant::now(),
+                        });
+                    }
+                }
+                if let Some(scroll) = self.lyric_scroll {
+                    let progress = (scroll.started.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - progress).powi(3);
+                    ui.set_scroll_offset(&list, scroll.from + (scroll.to - scroll.from) * eased);
+                    if progress >= 1.0 {
+                        self.lyric_scroll = None;
+                    } else {
+                        ui.request_repaint_after(Duration::from_millis(16));
+                    }
                 }
             });
 
         if hide {
             self.show_lyrics = false;
             self.lyric_line = None;
+            self.lyric_scroll = None;
         } else if lyrics.is_some() {
             self.lyric_line = active_line;
         }
@@ -1584,6 +1647,23 @@ impl App for Utahime {
     }
 }
 
+/// How strongly one lyric line is emphasised: 1 on the active line, fading with distance.
+fn lyric_emphasis(active: Option<usize>, row: usize) -> f32 {
+    let Some(active) = active else {
+        return 0.0;
+    };
+    match row.abs_diff(active) {
+        0 => 1.0,
+        1 => 0.4,
+        _ => 0.0,
+    }
+}
+
+/// The scroll offset that keeps the active lyric line a few rows from the top.
+fn lyric_scroll_target(active: usize) -> f32 {
+    (active as f32 * LYRIC_ROW_HEIGHT - 3.0 * LYRIC_ROW_HEIGHT).max(0.0)
+}
+
 /// Builds the system notification shown when a new track starts.
 fn track_notification(track: &Track) -> Notification {
     Notification::new(track.title.clone())
@@ -1723,6 +1803,22 @@ mod tests {
         assert_eq!(notification.title, "Song");
         assert_eq!(notification.body.as_deref(), Some("Artist — Album"));
         assert!(notification.silent);
+    }
+
+    #[test]
+    fn lyric_emphasis_fades_with_distance_from_the_active_line() {
+        assert_eq!(lyric_emphasis(None, 4), 0.0);
+        assert_eq!(lyric_emphasis(Some(4), 4), 1.0);
+        assert_eq!(lyric_emphasis(Some(4), 5), 0.4);
+        assert_eq!(lyric_emphasis(Some(4), 3), 0.4);
+        assert_eq!(lyric_emphasis(Some(4), 6), 0.0);
+    }
+
+    #[test]
+    fn lyric_scroll_keeps_the_active_line_below_the_top() {
+        assert_eq!(lyric_scroll_target(0), 0.0);
+        assert_eq!(lyric_scroll_target(3), 0.0);
+        assert_eq!(lyric_scroll_target(5), 2.0 * LYRIC_ROW_HEIGHT);
     }
 
     fn wait_for_lyrics(loader: &mut LyricsLoader) {
