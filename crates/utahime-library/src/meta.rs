@@ -43,7 +43,10 @@ pub fn read_metadata(path: &Path) -> TrackMetadata {
     let title = tag
         .and_then(|tag| tag.title())
         .and_then(clean)
-        .or_else(|| path.file_stem().and_then(|stem| clean(stem.to_string_lossy())))
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|stem| clean(stem.to_string_lossy()))
+        })
         .unwrap_or_else(|| UNKNOWN_TITLE.to_owned());
     let artist = tag
         .and_then(|tag| tag.artist())

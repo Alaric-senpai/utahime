@@ -60,15 +60,14 @@ impl Queue {
     #[must_use]
     pub fn new(tracks: Vec<Track>, start: usize) -> Self {
         let len = tracks.len();
-        let mut queue = Self {
+        Self {
             tracks,
             order: (0..len).collect(),
             pos: start.min(len.saturating_sub(1)),
             shuffle: false,
             repeat: Repeat::Off,
             rng: seed(),
-        };
-        queue
+        }
     }
 
     /// An empty queue.
