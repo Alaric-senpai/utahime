@@ -29,13 +29,7 @@ impl Utahime {
                             .fill()
                             .p(gap::SM)
                             .bg(theme.background)
-                            .children(|ui| {
-                                if self.search.trim().is_empty() || self.drill.is_some() {
-                                    outlet_with(ui, self);
-                                } else {
-                                    self.search_results(ui);
-                                }
-                            });
+                            .children(|ui| outlet_with(ui, self));
                     });
                     self.transport(ui);
                 });
