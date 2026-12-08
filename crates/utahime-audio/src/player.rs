@@ -603,7 +603,7 @@ mod tests {
     use std::io::Write;
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
 
     /// A sink that counts frames through a handle the test keeps.
@@ -612,6 +612,10 @@ mod tests {
         channels: u16,
         frames: Arc<AtomicU64>,
         closes: Arc<AtomicU64>,
+        /// Frames written before the sink starts waiting for `gate`.
+        gate_after: u64,
+        gate: Arc<AtomicBool>,
+        engaged: bool,
     }
 
     impl Output for CountingSink {
@@ -625,7 +629,17 @@ mod tests {
 
         fn write(&mut self, samples: &[f32]) -> Result<(), AudioError> {
             let frames = samples.len() / usize::from(self.channels.max(1));
-            self.frames.fetch_add(frames as u64, Ordering::SeqCst);
+            let total = self.frames.fetch_add(frames as u64, Ordering::SeqCst) + frames as u64;
+            if total >= self.gate_after && !self.gate.load(Ordering::SeqCst) {
+                if self.engaged {
+                    while !self.gate.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                } else {
+                    // Let the first track end and publish TrackAdvanced before blocking.
+                    self.engaged = true;
+                }
+            }
             Ok(())
         }
 
@@ -751,6 +765,9 @@ mod tests {
                 channels,
                 frames: Arc::clone(&counter),
                 closes: Arc::clone(&close_counter),
+                gate_after: u64::MAX,
+                gate: Arc::new(AtomicBool::new(true)),
+                engaged: false,
             }) as Box<dyn Output>)
         }));
         player.set_dsp(DspSettings {
@@ -781,14 +798,19 @@ mod tests {
         write_wav(&second, 100);
         let frames = Arc::new(AtomicU64::new(0));
         let closes = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(AtomicBool::new(false));
         let counter = Arc::clone(&frames);
         let close_counter = Arc::clone(&closes);
+        let gate_for_sink = Arc::clone(&gate);
         let player = Player::spawn_with(Box::new(move |rate, channels| {
             Ok(Box::new(CountingSink {
                 rate,
                 channels,
                 frames: Arc::clone(&counter),
                 closes: Arc::clone(&close_counter),
+                gate_after: 800,
+                gate: Arc::clone(&gate_for_sink),
+                engaged: false,
             }) as Box<dyn Output>)
         }));
         player.play(&first);
@@ -808,6 +830,7 @@ mod tests {
                             0,
                             "the output closed at the track boundary"
                         );
+                        gate.store(true, Ordering::SeqCst);
                     }
                     PlayerEvent::TrackEnded { path } => {
                         assert_eq!(path, second);
