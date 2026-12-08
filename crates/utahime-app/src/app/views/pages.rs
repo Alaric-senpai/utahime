@@ -358,6 +358,7 @@ impl Utahime {
                             .small()
                             .ghost()
                             .icon_only()
+                            .tooltip("Return to the full player")
                             .clicked()
                         {
                             ui.close_window();

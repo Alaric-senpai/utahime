@@ -30,6 +30,7 @@ impl Utahime {
                         .small()
                         .ghost()
                         .icon_only()
+                        .tooltip("Create a new playlist")
                         .clicked()
                     {
                         ui.open_dialog("create-playlist");
@@ -167,6 +168,7 @@ impl Utahime {
                             .ghost()
                             .icon_only()
                             .disabled(!back)
+                            .tooltip("Go back")
                             .clicked()
                         {
                             use_navigate(ui).back();
@@ -177,6 +179,7 @@ impl Utahime {
                             .small()
                             .ghost()
                             .icon_only()
+                            .tooltip("Go forward")
                             .clicked()
                         {
                             use_navigate(ui).forward();
@@ -195,6 +198,7 @@ impl Utahime {
                             .small()
                             .ghost()
                             .icon_only()
+                            .tooltip("Go to Home")
                             .clicked()
                         {
                             use_navigate(ui).push("/");
@@ -226,6 +230,7 @@ impl Utahime {
                             .small()
                             .ghost()
                             .icon_only()
+                            .tooltip("Open settings")
                             .clicked()
                         {
                             use_navigate(ui).push("/settings");
@@ -332,6 +337,7 @@ impl Utahime {
                         .small()
                         .ghost()
                         .icon_only()
+                        .tooltip("Show or hide the lyrics panel")
                         .clicked()
                     {
                         self.show_lyrics = !self.show_lyrics;
@@ -342,6 +348,7 @@ impl Utahime {
                         .small()
                         .ghost()
                         .icon_only()
+                        .tooltip("Open the equalizer")
                         .clicked()
                     {
                         use_navigate(ui).push("/equalizer");
@@ -352,6 +359,7 @@ impl Utahime {
                         .small()
                         .ghost()
                         .icon_only()
+                        .tooltip("Open the mini player")
                         .clicked()
                     {
                         self.open_mini(ui);

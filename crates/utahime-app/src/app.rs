@@ -957,14 +957,36 @@ fn database_path() -> anyhow::Result<PathBuf> {
 
 /// Builds the window options and runs the app.
 pub fn run() -> anyhow::Result<()> {
-    let options = Options::new("Utahime").size(1100, 720).min_size(760, 480);
+    let mut options = Options::new("Utahime")
+        .size(1100, 720)
+        .min_size(760, 480)
+        .app_id("utahime");
+    if let Some(icon) = app_icon() {
+        options = options.icon(icon);
+    }
     cpui::run(options, Utahime::new()?).map_err(|error| anyhow::anyhow!(error))?;
     Ok(())
+}
+
+/// Loads the bundled official app icon for the window and dock/taskbar.
+///
+/// The PNG is embedded at build time so an installed binary does not depend on a loose file.
+fn app_icon() -> Option<cpui::Bitmap> {
+    use image::imageops::FilterType;
+
+    let image = image::load_from_memory(include_bytes!("../../../app-icon.png")).ok()?;
+    let rgba = image.resize(64, 64, FilterType::Lanczos3).to_rgba8();
+    cpui::Bitmap::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bundled_app_icon_decodes() {
+        assert!(app_icon().is_some());
+    }
 
     #[test]
     fn custom_accents_accept_only_six_hex_digits() {

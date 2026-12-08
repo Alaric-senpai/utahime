@@ -103,6 +103,7 @@ impl Utahime {
                         .small()
                         .ghost()
                         .icon_only()
+                        .tooltip("List view")
                         .clicked()
                     {
                         self.notify("List view");
@@ -113,6 +114,7 @@ impl Utahime {
                         .small()
                         .ghost()
                         .icon_only()
+                        .tooltip("Grid view")
                         .clicked()
                     {
                         self.notify("Grid view");
@@ -151,6 +153,7 @@ impl Utahime {
                                         .small()
                                         .primary()
                                         .icon_only()
+                                        .tooltip("Pause playback")
                                         .clicked()
                                     {
                                         self.toggle();
@@ -161,6 +164,7 @@ impl Utahime {
                                     .small()
                                     .primary()
                                     .icon_only()
+                                    .tooltip("Play this track")
                                     .clicked()
                                 {
                                     self.queue.reset(vec![track.clone()], 0);
