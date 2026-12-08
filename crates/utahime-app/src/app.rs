@@ -344,6 +344,17 @@ impl Utahime {
     }
 
     fn start(&mut self, track: Track) {
+        self.adopt_track(&track);
+        self.player.set_volume(self.volume);
+        self.player.set_dsp(self.dsp);
+        self.player.play(track.path);
+        self.refresh_next();
+    }
+
+    /// Updates the interface for `track` without asking the player to start it.
+    ///
+    /// The engine calls this path when it crosses into the preloaded next file on its own.
+    fn adopt_track(&mut self, track: &Track) {
         self.covers.request(&track.path);
         self.lyrics.show(&track.path);
         self.lyric_line = None;
@@ -356,9 +367,12 @@ impl Utahime {
         self.seek_ms = 0.0;
         self.last_seek = Instant::now() - Duration::from_secs(1);
         self.state = PlayerState::Playing;
-        self.player.set_volume(self.volume);
-        self.player.set_dsp(self.dsp);
-        self.player.play(track.path);
+    }
+
+    /// Tells the engine which file follows, so it can start it without a gap.
+    fn refresh_next(&self) {
+        self.player
+            .set_next(self.queue.peek_next(true).map(|track| track.path.clone()));
     }
 
     /// Sends the current sound settings to the playback thread.
@@ -525,6 +539,15 @@ impl Utahime {
                     }
                 }
                 PlayerEvent::TrackEnded { .. } => self.advance(true),
+                PlayerEvent::TrackAdvanced { duration_ms, .. } => {
+                    if let Some(track) = self.queue.next(true).cloned() {
+                        self.adopt_track(&track);
+                        if duration_ms > 0 {
+                            self.duration_ms = duration_ms;
+                        }
+                        self.refresh_next();
+                    }
+                }
                 PlayerEvent::PositionChanged {
                     position_ms,
                     duration_ms,
@@ -1820,6 +1843,7 @@ impl Utahime {
                     };
                     if shuffle.clicked() {
                         self.queue.toggle_shuffle();
+                        self.refresh_next();
                     }
 
                     if ui
@@ -1879,6 +1903,7 @@ impl Utahime {
                     };
                     if repeat.clicked() {
                         self.queue.cycle_repeat();
+                        self.refresh_next();
                     }
                 });
 

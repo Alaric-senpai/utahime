@@ -47,6 +47,8 @@ pub enum PlayerCommand {
     SetVolume(u16),
     /// Replace the equalizer, tone, stereo, and speed settings.
     SetDsp(DspSettings),
+    /// Preload the file to play when the current one ends, or clear it.
+    SetNext(Option<PathBuf>),
     /// End the playback thread.
     Shutdown,
 }
@@ -65,6 +67,13 @@ pub enum PlayerEvent {
     TrackEnded {
         /// The file that ended.
         path: PathBuf,
+    },
+    /// Playback crossed into the preloaded next track without stopping.
+    TrackAdvanced {
+        /// The file that started.
+        path: PathBuf,
+        /// Duration reported by the decoder.
+        duration_ms: u64,
     },
     /// Playback position advanced, or was reset by a seek.
     PositionChanged {
@@ -154,6 +163,11 @@ impl Player {
         let _ = self.commands.send(PlayerCommand::SetDsp(settings));
     }
 
+    /// Preloads the file to play when the current one ends, or clears it with `None`.
+    pub fn set_next(&self, next: Option<PathBuf>) {
+        let _ = self.commands.send(PlayerCommand::SetNext(next));
+    }
+
     /// Takes the next event without blocking.
     #[must_use]
     pub fn try_recv(&self) -> Option<PlayerEvent> {
@@ -182,10 +196,17 @@ impl Drop for Player {
     }
 }
 
+/// A file opened ahead of time so the next track starts without a gap.
+struct PreparedNext {
+    path: PathBuf,
+    source: Option<AudioSource>,
+}
+
 struct Engine {
     factory: OutputFactory,
     events: Sender<PlayerEvent>,
     source: Option<AudioSource>,
+    next: Option<PreparedNext>,
     output: Option<Box<dyn Output>>,
     state: PlayerState,
     volume: f32,
@@ -203,6 +224,7 @@ impl Engine {
             factory,
             events,
             source: None,
+            next: None,
             output: None,
             state: PlayerState::Stopped,
             volume: 1.0,
@@ -268,6 +290,7 @@ impl Engine {
                     dsp.update(self.dsp_settings);
                 }
             }
+            PlayerCommand::SetNext(next) => self.prepare_next(next),
             PlayerCommand::Shutdown => {
                 self.stop();
                 return false;
@@ -278,6 +301,7 @@ impl Engine {
 
     fn start(&mut self, path: PathBuf) {
         self.stop();
+        self.next = None;
         let source = match AudioSource::open(&path) {
             Ok(source) => source,
             Err(error) => {
@@ -345,6 +369,7 @@ impl Engine {
             output.close();
         }
         self.source = None;
+        self.next = None;
         self.current_path = None;
         self.position_frames = 0;
         self.last_position_ms = 0;
@@ -403,6 +428,9 @@ impl Engine {
         };
         self.duration_ms = duration_ms;
         if !more {
+            if self.start_next() {
+                return;
+            }
             let position = self.position_ms(format.sample_rate);
             self.emit(PlayerEvent::PositionChanged {
                 position_ms: duration_ms.max(position),
@@ -443,6 +471,59 @@ impl Engine {
         }
     }
 
+    /// Opens the next file for reading, so the transition skips probing at the boundary.
+    fn prepare_next(&mut self, next: Option<PathBuf>) {
+        let Some(path) = next else {
+            self.next = None;
+            return;
+        };
+        if self
+            .next
+            .as_ref()
+            .is_some_and(|prepared| prepared.path == path)
+        {
+            return;
+        }
+        let source = AudioSource::open(&path).ok();
+        self.next = Some(PreparedNext { path, source });
+    }
+
+    /// Crosses into the preloaded track. Returns `false` when there is none to start.
+    fn start_next(&mut self) -> bool {
+        let Some(mut prepared) = self.next.take() else {
+            return false;
+        };
+        let source = match prepared.source.take() {
+            Some(source) => source,
+            None => match AudioSource::open(&prepared.path) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.emit(PlayerEvent::Error(format!(
+                        "Could not play {}: {error}",
+                        prepared.path.display()
+                    )));
+                    return false;
+                }
+            },
+        };
+        let format = source.format();
+        let duration_ms = source.duration_ms();
+        self.source = Some(source);
+        self.duration_ms = duration_ms;
+        self.position_frames = 0;
+        self.last_position_ms = 0;
+        self.current_path = Some(prepared.path.clone());
+        self.open_output(format);
+        if let Some(dsp) = self.dsp.as_mut() {
+            dsp.reset();
+        }
+        self.emit(PlayerEvent::TrackAdvanced {
+            path: prepared.path,
+            duration_ms,
+        });
+        true
+    }
+
     fn finish_track(&mut self) {
         if let Some(output) = self.output.as_mut() {
             let _ = output.flush();
@@ -451,6 +532,7 @@ impl Engine {
             output.close();
         }
         self.source = None;
+        self.next = None;
         let path = self.current_path.take();
         self.position_frames = 0;
         self.last_position_ms = 0;
@@ -529,6 +611,7 @@ mod tests {
         rate: u32,
         channels: u16,
         frames: Arc<AtomicU64>,
+        closes: Arc<AtomicU64>,
     }
 
     impl Output for CountingSink {
@@ -562,7 +645,9 @@ mod tests {
             0
         }
 
-        fn close(&mut self) {}
+        fn close(&mut self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Writes an original silent 16-bit mono PCM WAV for tests.
@@ -657,12 +742,15 @@ mod tests {
         let path = dir.path().join("tone.wav");
         write_wav(&path, 200);
         let frames = Arc::new(AtomicU64::new(0));
+        let closes = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&frames);
+        let close_counter = Arc::clone(&closes);
         let player = Player::spawn_with(Box::new(move |rate, channels| {
             Ok(Box::new(CountingSink {
                 rate,
                 channels,
                 frames: Arc::clone(&counter),
+                closes: Arc::clone(&close_counter),
             }) as Box<dyn Output>)
         }));
         player.set_dsp(DspSettings {
@@ -682,6 +770,58 @@ mod tests {
         let written = frames.load(Ordering::SeqCst);
         // 1 600 decoded frames at double speed should reach the sink as about 800.
         assert!((600..=1_000).contains(&written), "wrote {written} frames");
+    }
+
+    #[test]
+    fn the_preloaded_track_starts_without_closing_the_output() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("first.wav");
+        let second = dir.path().join("second.wav");
+        write_wav(&first, 100);
+        write_wav(&second, 100);
+        let frames = Arc::new(AtomicU64::new(0));
+        let closes = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&frames);
+        let close_counter = Arc::clone(&closes);
+        let player = Player::spawn_with(Box::new(move |rate, channels| {
+            Ok(Box::new(CountingSink {
+                rate,
+                channels,
+                frames: Arc::clone(&counter),
+                closes: Arc::clone(&close_counter),
+            }) as Box<dyn Output>)
+        }));
+        player.play(&first);
+        player.set_next(Some(second.clone()));
+
+        let mut advanced = false;
+        let mut ended = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(event) = player.recv_timeout(Duration::from_millis(50)) {
+                match event {
+                    PlayerEvent::TrackAdvanced { path, .. } => {
+                        assert_eq!(path, second);
+                        advanced = true;
+                        assert_eq!(
+                            closes.load(Ordering::SeqCst),
+                            0,
+                            "the output closed at the track boundary"
+                        );
+                    }
+                    PlayerEvent::TrackEnded { path } => {
+                        assert_eq!(path, second);
+                        ended = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(advanced, "the preloaded track never started");
+        assert!(ended, "the second track did not end");
+        let written = frames.load(Ordering::SeqCst);
+        assert!(written >= 1_500, "wrote {written} of 1 600 frames");
     }
 
     #[test]

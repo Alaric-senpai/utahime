@@ -199,6 +199,26 @@ impl Queue {
         self.current()
     }
 
+    /// The track [`next`](Self::next) would move to, without moving.
+    #[must_use]
+    pub fn peek_next(&self, auto: bool) -> Option<&Track> {
+        if self.tracks.is_empty() {
+            return None;
+        }
+        if auto && self.repeat == Repeat::One {
+            return self.current();
+        }
+        if self.pos + 1 < self.order.len() {
+            self.order
+                .get(self.pos + 1)
+                .and_then(|&i| self.tracks.get(i))
+        } else if self.repeat == Repeat::All {
+            self.order.first().and_then(|&i| self.tracks.get(i))
+        } else {
+            None
+        }
+    }
+
     /// Moves to the previous track, wrapping with repeat-all.
     ///
     /// Returns `None` at the start of a non-repeating queue, without moving.
@@ -310,6 +330,21 @@ mod tests {
         queue.set_repeat(Repeat::One);
         assert_eq!(queue.next(true).map(|t| t.id), Some(TrackId(1)));
         assert_eq!(queue.next(false).map(|t| t.id), Some(TrackId(2)));
+    }
+
+    #[test]
+    fn peek_next_matches_what_next_would_return() {
+        let mut queue = Queue::new(tracks(3), 0);
+        assert_eq!(queue.peek_next(true).map(|t| t.id), Some(TrackId(1)));
+        assert_eq!(queue.current().map(|t| t.id), Some(TrackId(0)));
+
+        queue.set_repeat(Repeat::One);
+        assert_eq!(queue.peek_next(true).map(|t| t.id), Some(TrackId(0)));
+        assert_eq!(queue.next(true).map(|t| t.id), Some(TrackId(0)));
+
+        queue.set_repeat(Repeat::Off);
+        queue.play_at(2);
+        assert!(queue.peek_next(true).is_none());
     }
 
     #[test]
