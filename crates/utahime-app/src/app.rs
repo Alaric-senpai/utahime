@@ -209,7 +209,20 @@ pub struct Utahime {
 impl Utahime {
     /// Opens the index and starts the background workers.
     pub fn new() -> anyhow::Result<Self> {
-        let db_path = database_path()?;
+        let mut app = Self::open(database_path()?)?;
+        app.restore_last_played();
+        Ok(app)
+    }
+
+    /// Opens the index at `db_path` and starts the background workers.
+    fn open(db_path: PathBuf) -> anyhow::Result<Self> {
+        Self::open_with(db_path, Player::spawn())
+    }
+
+    /// Opens the index at `db_path` with an explicit player.
+    ///
+    /// Tests pass a player backed by a silent sink so no sound device is needed.
+    fn open_with(db_path: PathBuf, player: Player) -> anyhow::Result<Self> {
         let index = Library::open(&db_path)
             .with_context(|| format!("could not open the library at {}", db_path.display()))?;
         let wake = Arc::new(WakeHandle::default());
@@ -232,7 +245,7 @@ impl Utahime {
             .flatten()
             .unwrap_or_default();
         let mut app = Self {
-            player: Player::spawn(),
+            player,
             library,
             index,
             wake,
@@ -299,7 +312,6 @@ impl Utahime {
             playlist_picker_search: String::new(),
         };
         app.refresh();
-        app.restore_last_played();
         Ok(app)
     }
 
