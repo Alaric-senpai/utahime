@@ -202,6 +202,8 @@ pub struct Utahime {
     tag_batch: bool,
     /// A cover chosen for the edited tracks.
     cover_image: Option<PathBuf>,
+    /// Search text inside the playlist's Add songs sheet.
+    playlist_picker_search: String,
 }
 
 impl Utahime {
@@ -294,6 +296,7 @@ impl Utahime {
             tag_paths: Vec::new(),
             tag_batch: false,
             cover_image: None,
+            playlist_picker_search: String::new(),
         };
         app.refresh();
         app.restore_last_played();
@@ -412,15 +415,6 @@ impl Utahime {
         self.rebuild_visible();
     }
 
-    fn close_group(&mut self) {
-        self.drill = None;
-        self.confirm_delete = None;
-        self.search.clear();
-        self.drill_tracks.clear();
-        self.rebuild_visible();
-    }
-
-    /// Plays the row at `base_index` from the currently visible list.
     fn play_base_index(&mut self, base_index: usize) {
         let Some(position) = self.visible.iter().position(|&index| index == base_index) else {
             return;
@@ -859,10 +853,17 @@ impl App for Utahime {
             self.mini_window(ui);
             return;
         }
+        if let Some(message) = self.message.take() {
+            ui.toast(message).danger();
+        }
+        if let Some(notice) = self.notice.take() {
+            ui.toast(notice).success();
+        }
         views::router::show(self, ui);
         self.sound_sheet(ui);
         self.tag_sheet(ui);
         self.playlist_dialog(ui);
+        self.add_songs_sheet(ui);
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {

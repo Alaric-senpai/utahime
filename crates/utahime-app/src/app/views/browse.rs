@@ -200,7 +200,15 @@ impl Utahime {
                 .ghost()
                 .clicked()
             {
-                self.close_group();
+                let parent = match section {
+                    "Artists" => "/artists",
+                    "Albums" => "/albums",
+                    "Genres" => "/genres",
+                    "Playlists" => "/playlists",
+                    "Folders" => "/folders",
+                    _ => "/",
+                };
+                use_navigate(ui).push(parent);
             }
             ui.heading(&title);
             let count = self.drill_tracks.len();
@@ -213,6 +221,9 @@ impl Utahime {
                 .clicked()
             {
                 self.close_search_and_play_all();
+            }
+            if playlist.is_some() && ui.button("Add songs").icon(IconName::Plus).clicked() {
+                ui.open_dialog("add-songs");
             }
             if let Some((id, name)) = &playlist {
                 let label = if self.confirm_delete == Some(*id) {
@@ -230,7 +241,7 @@ impl Utahime {
                     if self.confirm_delete == Some(*id) {
                         self.library.remove_playlist(*id);
                         self.notify(format!("Deleted “{name}”"));
-                        self.close_group();
+                        use_navigate(ui).push("/playlists");
                     } else {
                         self.confirm_delete = Some(*id);
                     }
@@ -247,33 +258,6 @@ impl Utahime {
         }
     }
 
-    /// The playlist tracks are appended to, when the choice still exists.
-    pub(crate) fn playlist_target(&self) -> Option<i64> {
-        self.playlists
-            .iter()
-            .any(|playlist| playlist.id == self.playlist_choice)
-            .then_some(self.playlist_choice)
-    }
-
-    pub(crate) fn playlist_bar(&mut self, ui: &mut Ui<'_>) {
-        if self.playlists.is_empty() {
-            return;
-        }
-        let options: Vec<(i64, String)> = self
-            .playlists
-            .iter()
-            .map(|playlist| (playlist.id, playlist.name.clone()))
-            .collect();
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("Add tracks to").text_sm().muted();
-            ui.select(&mut self.playlist_choice, &options)
-                .small()
-                .w(180);
-            ui.text("then press + on a row.").text_sm().muted();
-        });
-    }
-
-    /// The list of playlists, with creation and a play shortcut.
     pub(crate) fn playlists_page(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         ui.row().w_fill().gap(12).items_center().children(|ui| {
@@ -419,7 +403,7 @@ impl Utahime {
             });
     }
 
-    /// Draws the active track list and applies clicks after the rows are declared.
+    /// The track table from the reference design: cover, title, album, format, duration.
     pub(crate) fn track_list(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         if self.visible.is_empty() {
@@ -461,53 +445,53 @@ impl Utahime {
                                 FileDialog::open_folder().title("Add a music folder"),
                             );
                         }
-                    } else if favourites && self.search.trim().is_empty() {
-                        ui.text("Press the heart on a song to keep it here.")
-                            .muted();
                     }
                 });
             return;
         }
 
-        self.playlist_bar(ui);
+        ui.row()
+            .w_fill()
+            .px(10)
+            .gap(10)
+            .items_center()
+            .children(|ui| {
+                ui.text("#").text_sm().muted().w(28);
+                ui.text("Title").text_sm().muted().w_fill();
+                ui.text("Album").text_sm().muted().w(180);
+                ui.text("Format").text_sm().muted().w(80);
+                ui.text("Duration")
+                    .text_sm()
+                    .muted()
+                    .w(56)
+                    .text_align(Align::End);
+            });
 
-        let target = self.playlist_target();
-        let target_name = target.and_then(|id| {
-            self.playlists
-                .iter()
-                .find(|playlist| playlist.id == id)
-                .map(|playlist| playlist.name.clone())
-        });
-        let remove_from = match &self.drill {
-            Some(Group::Playlist { id, .. }) => Some(*id),
-            _ => None,
-        };
+        let base: Vec<_> = self.base_tracks().to_vec();
+        let visible = self.visible.clone();
         let current_id = self.now_playing.as_ref().map(|track| track.id);
-        let favourite_ids = &self.favourite_ids;
-        let selected = self.selected;
-        let base = self.base_tracks();
-        let visible = &self.visible;
-        let mut hit: Option<(usize, bool)> = None;
-        let mut favourite: Option<(TrackId, String)> = None;
-        let mut add: Option<(TrackId, String)> = None;
-        let mut remove: Option<(TrackId, String)> = None;
+        let mut play = None;
         ui.list(visible.len())
-            .row_height(44)
+            .row_height(52)
             .fill()
             .show(|ui, row| {
                 let base_index = visible[row];
                 let track = &base[base_index];
+                self.covers.request(&track.path);
+                let bitmap = self.covers.get(&track.path).cloned();
                 let is_current = current_id == Some(track.id);
-                let is_favourite = favourite_ids.contains(&track.id.0);
-                let is_selected = selected == Some(base_index);
                 let background = if is_current {
                     theme.background.mix(theme.accent, 0.16)
-                } else if is_selected {
-                    theme.background.mix(theme.accent, 0.09)
                 } else {
                     theme.background
                 };
-                let ((play, favourite_clicked, add_clicked, remove_clicked), response) = ui
+                let format = track
+                    .path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let (_, response) = ui
                     .row()
                     .fill()
                     .px(10)
@@ -517,17 +501,26 @@ impl Utahime {
                     .bg(background)
                     .hover(|style| style.bg(theme.background.mix(theme.foreground, 0.05)))
                     .children_with_response(|ui| {
-                        ui.icon(if is_current {
-                            IconName::Volume
+                        if let Some(bitmap) = bitmap {
+                            ui.image(&bitmap).size(40, 40);
                         } else {
-                            IconName::Music
-                        })
-                        .size(18)
-                        .text_color(if is_current {
-                            theme.accent
-                        } else {
-                            theme.muted_foreground
-                        });
+                            ui.column()
+                                .size(40, 40)
+                                .bg(theme.muted)
+                                .rounded(4)
+                                .items_center()
+                                .justify_center()
+                                .children(|ui| {
+                                    ui.icon(IconName::MusicNote)
+                                        .size(18)
+                                        .text_color(theme.muted_foreground);
+                                });
+                        }
+                        ui.text((row + 1).to_string())
+                            .text_sm()
+                            .muted()
+                            .w(28)
+                            .text_align(Align::End);
                         ui.column().w_fill().gap(1).children(|ui| {
                             ui.text(&track.title)
                                 .w_fill()
@@ -538,118 +531,22 @@ impl Utahime {
                                 } else {
                                     theme.foreground
                                 });
-                            ui.text(format_args!("{} · {}", track.artist, track.album))
-                                .text_sm()
-                                .muted()
-                                .w_fill()
-                                .truncate();
+                            ui.text(&track.artist).text_sm().muted().w_fill().truncate();
                         });
+                        ui.text(&track.album).text_sm().muted().w(180).truncate();
+                        ui.text(format).text_sm().muted().w(80);
                         ui.text(format_duration(track.duration_ms))
                             .text_sm()
                             .muted()
                             .w(56)
                             .text_align(Align::End);
-                        let heart = ui
-                            .button(if is_favourite {
-                                "Remove from favourites"
-                            } else {
-                                "Add to favourites"
-                            })
-                            .icon(IconName::Heart)
-                            .small()
-                            .icon_only()
-                            .tooltip(if is_favourite {
-                                "Remove from favourites"
-                            } else {
-                                "Add to favourites"
-                            });
-                        let heart = if is_favourite {
-                            heart.primary()
-                        } else {
-                            heart.ghost()
-                        };
-                        let favourite_clicked = heart.clicked();
-                        let play_clicked = ui
-                            .button("Play")
-                            .icon(IconName::Play)
-                            .small()
-                            .ghost()
-                            .icon_only()
-                            .tooltip("Play from here")
-                            .clicked();
-                        let add_clicked = ui
-                            .button("Add to playlist")
-                            .icon(IconName::Plus)
-                            .small()
-                            .ghost()
-                            .icon_only()
-                            .tooltip("Add to the selected playlist")
-                            .disabled(target.is_none())
-                            .clicked();
-                        let remove_clicked = if remove_from.is_some() {
-                            ui.button("Remove from playlist")
-                                .icon(IconName::Trash)
-                                .small()
-                                .ghost()
-                                .icon_only()
-                                .tooltip("Remove from this playlist")
-                                .clicked()
-                        } else {
-                            false
-                        };
-                        (play_clicked, favourite_clicked, add_clicked, remove_clicked)
                     });
-                if favourite_clicked {
-                    favourite = Some((track.id, track.title.clone()));
-                }
-                if add_clicked {
-                    add = Some((track.id, track.title.clone()));
-                }
-                if remove_clicked {
-                    remove = Some((track.id, track.title.clone()));
-                }
-                if play || response.double_clicked() {
-                    hit = Some((base_index, true));
-                } else if response.clicked() {
-                    hit = Some((base_index, false));
+                if response.clicked() || response.double_clicked() {
+                    play = Some(base_index);
                 }
             });
-
-        if let Some((track, title)) = favourite {
-            self.toggle_favourite(track, &title);
-        }
-        if let Some((track, title)) = add {
-            match (target, target_name.as_deref()) {
-                (Some(LIKED_SONGS_ID), _) => {
-                    self.library.set_favourite(track, true);
-                    self.favourite_ids.insert(track.0);
-                    self.notify(format!("Added “{title}” to Liked Songs"));
-                }
-                (Some(playlist), Some(name)) => {
-                    self.library.add_to_playlist(playlist, track);
-                    self.notify(format!("Added “{title}” to “{name}”"));
-                }
-                _ => self.report("Choose a playlist first."),
-            }
-        }
-        if let Some((track, title)) = remove
-            && let Some(playlist) = remove_from
-        {
-            if playlist == LIKED_SONGS_ID {
-                self.library.set_favourite(track, false);
-                self.favourite_ids.remove(&track.0);
-            } else {
-                self.library.remove_from_playlist(playlist, track);
-            }
-            self.notify(format!("Removed “{title}” from the playlist"));
-        }
-
-        if let Some((base_index, play)) = hit {
-            if play {
-                self.play_base_index(base_index);
-            } else {
-                self.selected = Some(base_index);
-            }
+        if let Some(index) = play {
+            self.play_base_index(index);
         }
     }
 }
@@ -673,66 +570,74 @@ impl Utahime {
             ui.text("Nothing indexed yet.").muted();
             return;
         }
-        for row in names.chunks(3) {
-            ui.row().w_fill().gap(gap::MD).children(|ui| {
-                for name in row {
-                    let tracks = match kind {
-                        GridKind::Artist => self.index.tracks_by_artist(name).ok(),
-                        GridKind::Album => self.index.tracks_by_album(name).ok(),
-                        GridKind::Genre => self.index.tracks_by_genre(name).ok(),
-                    };
-                    let cover_path = tracks
-                        .as_ref()
-                        .and_then(|tracks| tracks.first())
-                        .map(|track| track.path.clone());
-                    if let Some(path) = cover_path.as_ref() {
-                        self.covers.request(path);
-                    }
-                    let bitmap = cover_path.as_ref().and_then(|path| self.covers.get(path));
-                    let subtitle = tracks
-                        .as_ref()
-                        .map(|tracks| format!("{} tracks", tracks.len()))
-                        .unwrap_or_default();
-                    let route = match kind {
-                        GridKind::Artist => format!("/artists/{name}"),
-                        GridKind::Album => format!("/albums/{name}"),
-                        GridKind::Genre => format!("/genres/{name}"),
-                    };
-                    let icon = match kind {
-                        GridKind::Artist => IconName::User,
-                        GridKind::Album => IconName::Headphones,
-                        GridKind::Genre => IconName::Tag,
-                    };
-                    let (_, response) = ui
-                        .column()
-                        .w_fill()
-                        .p(gap::MD)
-                        .gap(gap::SM)
-                        .bg(theme.surface)
-                        .rounded(radius::MD)
-                        .children_with_response(|ui| {
-                            ui.column()
-                                .w(150)
-                                .h(150)
-                                .bg(theme.muted)
-                                .rounded(radius::SM)
-                                .items_center()
-                                .justify_center()
-                                .children(|ui| {
-                                    if let Some(bitmap) = bitmap {
-                                        ui.image(bitmap).w(150).h(150);
+        ui.scroll().fill().children(|ui| {
+            for row in names.chunks(3) {
+                ui.row().w_fill().gap(gap::MD).children(|ui| {
+                    for name in row {
+                        let tracks = match kind {
+                            GridKind::Artist => self.index.tracks_by_artist(name).ok(),
+                            GridKind::Album => self.index.tracks_by_album(name).ok(),
+                            GridKind::Genre => self.index.tracks_by_genre(name).ok(),
+                        };
+                        let cover_path = tracks
+                            .as_ref()
+                            .and_then(|tracks| tracks.first())
+                            .map(|track| track.path.clone());
+                        if let Some(path) = cover_path.as_ref() {
+                            self.covers.request(path);
+                        }
+                        let bitmap = cover_path.as_ref().and_then(|path| self.covers.get(path));
+                        let subtitle = tracks
+                            .as_ref()
+                            .map(|tracks| format!("{} tracks", tracks.len()))
+                            .unwrap_or_default();
+                        let route = match kind {
+                            GridKind::Artist => format!("/artists/{name}"),
+                            GridKind::Album => format!("/albums/{name}"),
+                            GridKind::Genre => format!("/genres/{name}"),
+                        };
+                        let icon = match kind {
+                            GridKind::Artist => IconName::User,
+                            GridKind::Album => IconName::Headphones,
+                            GridKind::Genre => IconName::Tag,
+                        };
+                        let (_, response) = ui
+                            .column()
+                            .w_fill()
+                            .p(gap::MD)
+                            .gap(gap::SM)
+                            .bg(theme.surface)
+                            .rounded(radius::MD)
+                            .children_with_response(|ui| {
+                                ui.column()
+                                    .w_fill()
+                                    .h(220)
+                                    .bg(theme.muted)
+                                    .rounded(if matches!(kind, GridKind::Artist) {
+                                        120.0
                                     } else {
-                                        ui.icon(icon).size(48).text_color(theme.muted_foreground);
-                                    }
-                                });
-                            ui.text(name).w_fill().truncate().font_medium();
-                            ui.text(subtitle).text_sm().muted();
-                        });
-                    if response.clicked() {
-                        use_navigate(ui).push(&route);
+                                        radius::SM
+                                    })
+                                    .items_center()
+                                    .justify_center()
+                                    .children(|ui| {
+                                        if let Some(bitmap) = bitmap {
+                                            ui.image(bitmap).w(216).h(216);
+                                        } else {
+                                            ui.icon(icon)
+                                                .size(56)
+                                                .text_color(theme.muted_foreground);
+                                        }
+                                    });
+                                ui.text(name).w_fill().truncate().font_medium();
+                                ui.text(subtitle).text_sm().muted();
+                            });
+                        if response.clicked() {
+                            use_navigate(ui).push(&route);
+                        }
                     }
-                }
-            });
-        }
+                });
+            }
+        });
     }
 }

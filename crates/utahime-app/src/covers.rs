@@ -15,7 +15,7 @@ use utahime_library::load_cover_thumbnail;
 use utahime_library::theme::Palette;
 
 /// Covers kept in memory. Enough for the current album and the ones just played.
-const CACHE_LIMIT: usize = 24;
+const CACHE_LIMIT: usize = 256;
 /// Longest side of a decoded thumbnail, in pixels.
 const THUMBNAIL_SIZE: u32 = 128;
 

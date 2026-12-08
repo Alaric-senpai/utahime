@@ -51,8 +51,13 @@ impl Utahime {
                     }
                 });
 
+                let collections: Vec<_> = playlists
+                    .iter()
+                    .filter(|playlist| playlist.id != LIKED_SONGS_ID)
+                    .cloned()
+                    .collect();
                 ui.text("Collections").font_medium();
-                ui.list(playlists.len() + 1)
+                ui.list(collections.len() + 1)
                     .row_height(60)
                     .fill()
                     .show(|ui, row| {
@@ -64,7 +69,7 @@ impl Utahime {
                                 "/favourites".to_owned(),
                             )
                         } else {
-                            let playlist = &playlists[row - 1];
+                            let playlist = &collections[row - 1];
                             (
                                 playlist.name.clone(),
                                 format!("Playlist · {} songs", playlist.track_count),
@@ -80,7 +85,7 @@ impl Utahime {
                                 .map(|track| track.path)
                         } else {
                             self.index
-                                .latest_playlist_track(playlists[row - 1].id)
+                                .latest_playlist_track(collections[row - 1].id)
                                 .ok()
                                 .flatten()
                                 .map(|track| track.path)
@@ -237,18 +242,6 @@ impl Utahime {
                         }
                     });
             });
-        if let Some(message) = self.message.clone() {
-            ui.text(message)
-                .text_sm()
-                .text_color(theme.danger)
-                .truncate();
-        }
-        if let Some(notice) = self.notice.clone() {
-            ui.text(notice)
-                .text_sm()
-                .text_color(theme.accent)
-                .truncate();
-        }
         if let Some(status) = self.scan_status.clone() {
             ui.text(status).text_sm().muted().truncate();
         }
@@ -273,35 +266,47 @@ impl Utahime {
                 let cover = self
                     .now_playing
                     .as_ref()
-                    .and_then(|track| self.covers.get(&track.path));
-                if let Some(bitmap) = cover {
-                    ui.image(bitmap).size(56, 56);
-                } else {
-                    ui.column()
-                        .size(56, 56)
-                        .bg(theme.muted)
-                        .rounded(8)
-                        .items_center()
-                        .justify_center()
-                        .children(|ui| {
-                            ui.icon(IconName::Music)
-                                .size(24)
-                                .text_color(theme.muted_foreground);
+                    .and_then(|track| self.covers.get(&track.path))
+                    .cloned();
+                let title = self.now_playing.as_ref().map(|track| track.title.clone());
+                let artist = self.now_playing.as_ref().map(|track| track.artist.clone());
+                let (_, banner) = ui
+                    .row()
+                    .w(300)
+                    .gap(10)
+                    .items_center()
+                    .children_with_response(|ui| {
+                        if let Some(bitmap) = cover {
+                            ui.image(&bitmap).size(56, 56);
+                        } else {
+                            ui.column()
+                                .size(56, 56)
+                                .bg(theme.muted)
+                                .rounded(8)
+                                .items_center()
+                                .justify_center()
+                                .children(|ui| {
+                                    ui.icon(IconName::Music)
+                                        .size(24)
+                                        .text_color(theme.muted_foreground);
+                                });
+                        }
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            if let Some(title) = title {
+                                ui.text(title).font_medium().truncate();
+                            } else {
+                                ui.text("Nothing playing").font_medium();
+                            }
+                            if let Some(artist) = artist {
+                                ui.text(artist).text_sm().muted().truncate();
+                            } else {
+                                ui.text("Pick a song to begin").text_sm().muted();
+                            }
                         });
+                    });
+                if banner.clicked() {
+                    use_navigate(ui).push("/now-playing");
                 }
-
-                ui.column().w(200).gap(2).children(|ui| {
-                    match &self.now_playing {
-                        Some(track) => {
-                            ui.text(&track.title).font_medium().truncate();
-                            ui.text(&track.artist).text_sm().muted().truncate();
-                        }
-                        None => {
-                            ui.text("Nothing playing").font_medium();
-                            ui.text("Pick a song to begin").text_sm().muted();
-                        }
-                    };
-                });
 
                 let duration = self.duration_ms;
                 ui.column().fill().gap(2).children(|ui| {

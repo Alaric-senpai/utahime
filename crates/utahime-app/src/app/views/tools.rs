@@ -175,4 +175,94 @@ impl Utahime {
             .map(|track| track.path.clone())
             .collect()
     }
+
+    /// The playlist detail screen's song picker: the only place songs are added or removed.
+    pub(crate) fn add_songs_sheet(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let Some(Group::Playlist { id, .. }) = self.drill.clone() else {
+            return;
+        };
+        let needle = self.playlist_picker_search.trim().to_lowercase();
+        let candidates: Vec<_> = self
+            .songs
+            .iter()
+            .filter(|track| {
+                needle.is_empty()
+                    || track.title.to_lowercase().contains(&needle)
+                    || track.artist.to_lowercase().contains(&needle)
+                    || track.album.to_lowercase().contains(&needle)
+            })
+            .take(80)
+            .cloned()
+            .collect();
+        let members: std::collections::HashSet<i64> = if id == LIKED_SONGS_ID {
+            self.favourite_ids.clone()
+        } else {
+            self.index
+                .playlist_tracks(id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|track| track.id.0)
+                .collect()
+        };
+        ui.sheet("add-songs")
+            .title("Add songs")
+            .description("Search your local library and add tracks to this playlist.")
+            .size(560)
+            .children(|ui| {
+                ui.column().fill().gap(8).children(|ui| {
+                    ui.text_input(&mut self.playlist_picker_search)
+                        .placeholder("Search songs, artists, albums")
+                        .w_fill();
+                    ui.scroll().fill().children(|ui| {
+                        ui.list(candidates.len())
+                            .row_height(52)
+                            .fill()
+                            .show(|ui, row| {
+                                let track = &candidates[row];
+                                self.covers.request(&track.path);
+                                let bitmap = self.covers.get(&track.path).cloned();
+                                let added = members.contains(&track.id.0);
+                                let (_, response) = ui
+                                    .row()
+                                    .fill()
+                                    .px(10)
+                                    .gap(10)
+                                    .items_center()
+                                    .rounded(6)
+                                    .children_with_response(|ui| {
+                                        if let Some(bitmap) = bitmap {
+                                            ui.image(&bitmap).size(40, 40);
+                                        } else {
+                                            ui.icon(IconName::MusicNote)
+                                                .size(20)
+                                                .text_color(theme.muted_foreground);
+                                        }
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text(&track.title).w_fill().truncate().font_medium();
+                                            ui.text(&track.artist)
+                                                .text_sm()
+                                                .muted()
+                                                .w_fill()
+                                                .truncate();
+                                        });
+                                        let label = if added { "Remove" } else { "Add" };
+                                        let _ = ui.button(label).small().primary().clicked();
+                                    });
+                                if response.clicked() {
+                                    if id == LIKED_SONGS_ID {
+                                        self.toggle_favourite(track.id, &track.title);
+                                    } else if added {
+                                        self.library.remove_from_playlist(id, track.id);
+                                        self.notify(format!("Removed “{}”", track.title));
+                                    } else {
+                                        self.library.add_to_playlist(id, track.id);
+                                        self.notify(format!("Added “{}”", track.title));
+                                    }
+                                }
+                            });
+                    });
+                });
+            });
+    }
 }
