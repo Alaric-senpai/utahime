@@ -919,37 +919,6 @@ fn parse_hex(value: &str) -> Option<Rgb> {
         .map(utahime_theme::Rgb::from_hex)
 }
 
-/// Draws one row of a group list and reports whether it was activated.
-fn group_row(
-    ui: &mut Ui<'_>,
-    theme: &cpui::Theme,
-    icon: IconName,
-    name: &str,
-    subtitle: &str,
-) -> bool {
-    let (_, response) = ui
-        .row()
-        .fill()
-        .px(10)
-        .gap(10)
-        .items_center()
-        .rounded(6)
-        .hover(|style| style.bg(theme.background.mix(theme.foreground, 0.05)))
-        .children_with_response(|ui| {
-            ui.icon(icon).size(18).text_color(theme.muted_foreground);
-            ui.column().w_fill().gap(1).children(|ui| {
-                ui.text(name).w_fill().truncate().font_medium();
-                if !subtitle.is_empty() {
-                    ui.text(subtitle).text_sm().muted().w_fill().truncate();
-                }
-            });
-            ui.icon(IconName::ChevronRight)
-                .size(16)
-                .text_color(theme.muted_foreground);
-        });
-    response.clicked() || response.double_clicked()
-}
-
 fn count_label(count: usize) -> String {
     match count {
         1 => "1 track".to_owned(),

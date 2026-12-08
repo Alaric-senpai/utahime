@@ -1,10 +1,17 @@
 //! View methods for the browse screens.
 //! Split out of `app.rs` so each screen stays small and reviewable.
 
+use cpui_router::use_navigate;
+
 use crate::app::*;
+use crate::design::{gap, radius};
 
 impl Utahime {
     pub(crate) fn content(&mut self, ui: &mut Ui<'_>) {
+        if self.view == View::Songs && self.drill.is_none() && self.songs.is_empty() {
+            self.empty_library(ui);
+            return;
+        }
         let theme = ui.theme();
         ui.column()
             .fill()
@@ -33,16 +40,7 @@ impl Utahime {
                         let count = self.artists.len();
                         self.header(ui, "Artists", count, "");
                         let names = self.artists.clone();
-                        let mut open = None;
-                        ui.list(names.len()).row_height(38).fill().show(|ui, row| {
-                            let name = &names[row];
-                            if group_row(ui, &theme, IconName::User, name, "") {
-                                open = Some(Group::Artist(name.clone()));
-                            }
-                        });
-                        if let Some(group) = open {
-                            self.open_group(group);
-                        }
+                        self.group_grid(ui, GridKind::Artist, &names);
                     }
                 }
                 View::Albums => {
@@ -53,16 +51,7 @@ impl Utahime {
                         let count = self.albums.len();
                         self.header(ui, "Albums", count, "");
                         let names = self.albums.clone();
-                        let mut open = None;
-                        ui.list(names.len()).row_height(38).fill().show(|ui, row| {
-                            let name = &names[row];
-                            if group_row(ui, &theme, IconName::Headphones, name, "") {
-                                open = Some(Group::Album(name.clone()));
-                            }
-                        });
-                        if let Some(group) = open {
-                            self.open_group(group);
-                        }
+                        self.group_grid(ui, GridKind::Album, &names);
                     }
                 }
                 View::Genres => {
@@ -73,16 +62,7 @@ impl Utahime {
                         let count = self.genres.len();
                         self.header(ui, "Genres", count, "");
                         let names = self.genres.clone();
-                        let mut open = None;
-                        ui.list(names.len()).row_height(38).fill().show(|ui, row| {
-                            let name = &names[row];
-                            if group_row(ui, &theme, IconName::Tag, name, "") {
-                                open = Some(Group::Genre(name.clone()));
-                            }
-                        });
-                        if let Some(group) = open {
-                            self.open_group(group);
-                        }
+                        self.group_grid(ui, GridKind::Genre, &names);
                     }
                 }
                 View::Playlists => {
@@ -394,6 +374,51 @@ impl Utahime {
         }
     }
 
+    /// The first-run state from the reference design.
+    pub(crate) fn empty_library(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.column()
+            .fill()
+            .items_center()
+            .justify_center()
+            .gap(gap::LG)
+            .children(|ui| {
+                ui.column()
+                    .w(128)
+                    .h(128)
+                    .bg(theme.muted)
+                    .rounded(radius::MD)
+                    .items_center()
+                    .justify_center()
+                    .children(|ui| {
+                        ui.icon(IconName::MusicNote)
+                            .size(64)
+                            .text_color(theme.muted_foreground);
+                    });
+                ui.heading("Your local library is empty");
+                ui.text(
+                    "Point Utahime to a folder on your drive to index FLAC, ALAC, MP3, OGG, \
+                     and synced .lrc lyrics—100% offline.",
+                )
+                .muted()
+                .w(420);
+                if ui
+                    .button("Add folder")
+                    .icon(IconName::Plus)
+                    .primary()
+                    .clicked()
+                {
+                    ui.show_file_dialog(
+                        "add-folder",
+                        FileDialog::open_folder().title("Add a music folder"),
+                    );
+                }
+                ui.text("Tip: Drag & drop a music folder anywhere in this window")
+                    .text_sm()
+                    .muted();
+            });
+    }
+
     /// Draws the active track list and applies clicks after the rows are declared.
     pub(crate) fn track_list(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
@@ -625,6 +650,89 @@ impl Utahime {
             } else {
                 self.selected = Some(base_index);
             }
+        }
+    }
+}
+
+/// The kind of group shown in a browse grid.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum GridKind {
+    /// Artist cards use a circular crop.
+    Artist,
+    /// Album cards use square cover art.
+    Album,
+    /// Genre cards use a tag glyph until a cover is available.
+    Genre,
+}
+
+impl Utahime {
+    /// A compact card grid matching the reference design's browse pages.
+    pub(crate) fn group_grid(&mut self, ui: &mut Ui<'_>, kind: GridKind, names: &[String]) {
+        let theme = ui.theme();
+        if names.is_empty() {
+            ui.text("Nothing indexed yet.").muted();
+            return;
+        }
+        for row in names.chunks(3) {
+            ui.row().w_fill().gap(gap::MD).children(|ui| {
+                for name in row {
+                    let tracks = match kind {
+                        GridKind::Artist => self.index.tracks_by_artist(name).ok(),
+                        GridKind::Album => self.index.tracks_by_album(name).ok(),
+                        GridKind::Genre => self.index.tracks_by_genre(name).ok(),
+                    };
+                    let cover_path = tracks
+                        .as_ref()
+                        .and_then(|tracks| tracks.first())
+                        .map(|track| track.path.clone());
+                    if let Some(path) = cover_path.as_ref() {
+                        self.covers.request(path);
+                    }
+                    let bitmap = cover_path.as_ref().and_then(|path| self.covers.get(path));
+                    let subtitle = tracks
+                        .as_ref()
+                        .map(|tracks| format!("{} tracks", tracks.len()))
+                        .unwrap_or_default();
+                    let route = match kind {
+                        GridKind::Artist => format!("/artists/{name}"),
+                        GridKind::Album => format!("/albums/{name}"),
+                        GridKind::Genre => format!("/genres/{name}"),
+                    };
+                    let icon = match kind {
+                        GridKind::Artist => IconName::User,
+                        GridKind::Album => IconName::Headphones,
+                        GridKind::Genre => IconName::Tag,
+                    };
+                    let (_, response) = ui
+                        .column()
+                        .w_fill()
+                        .p(gap::MD)
+                        .gap(gap::SM)
+                        .bg(theme.surface)
+                        .rounded(radius::MD)
+                        .children_with_response(|ui| {
+                            ui.column()
+                                .w(150)
+                                .h(150)
+                                .bg(theme.muted)
+                                .rounded(radius::SM)
+                                .items_center()
+                                .justify_center()
+                                .children(|ui| {
+                                    if let Some(bitmap) = bitmap {
+                                        ui.image(bitmap).w(150).h(150);
+                                    } else {
+                                        ui.icon(icon).size(48).text_color(theme.muted_foreground);
+                                    }
+                                });
+                            ui.text(name).w_fill().truncate().font_medium();
+                            ui.text(subtitle).text_sm().muted();
+                        });
+                    if response.clicked() {
+                        use_navigate(ui).push(&route);
+                    }
+                }
+            });
         }
     }
 }
