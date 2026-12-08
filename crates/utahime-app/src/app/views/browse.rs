@@ -173,6 +173,7 @@ impl Utahime {
     }
 
     pub(crate) fn drill_header(&mut self, ui: &mut Ui<'_>, fallback: &str) {
+        let theme = ui.theme();
         let title = match &self.drill {
             Some(Group::Artist(name)) | Some(Group::Album(name)) | Some(Group::Genre(name)) => {
                 name.clone()
@@ -193,61 +194,129 @@ impl Utahime {
             Some(Group::Playlist { id, name }) => Some((*id, name.clone())),
             _ => None,
         };
-        ui.row().w_fill().gap(12).items_center().children(|ui| {
-            if ui
-                .button(section)
-                .icon(IconName::ChevronLeft)
-                .ghost()
-                .clicked()
-            {
-                let parent = match section {
-                    "Artists" => "/artists",
-                    "Albums" => "/albums",
-                    "Genres" => "/genres",
-                    "Playlists" => "/playlists",
-                    "Folders" => "/folders",
-                    _ => "/",
-                };
-                use_navigate(ui).push(parent);
-            }
-            ui.heading(&title);
-            let count = self.drill_tracks.len();
-            ui.text(count_label(count)).text_sm().muted();
-            ui.spacer();
-            if ui
-                .button("Play all")
-                .icon(IconName::Play)
-                .primary()
-                .clicked()
-            {
-                self.close_search_and_play_all();
-            }
-            if playlist.is_some() && ui.button("Add songs").icon(IconName::Plus).clicked() {
-                ui.open_dialog("add-songs");
-            }
-            if let Some((id, name)) = &playlist {
-                let label = if self.confirm_delete == Some(*id) {
-                    "Confirm delete"
+        let count = self.drill_tracks.len();
+        let total_ms: u64 = self
+            .drill_tracks
+            .iter()
+            .map(|track| track.duration_ms)
+            .sum();
+        let cover_path = self.drill_tracks.first().map(|track| track.path.clone());
+        if let Some(path) = cover_path.as_ref() {
+            self.covers.request(path);
+        }
+        let cover = cover_path
+            .as_ref()
+            .and_then(|path| self.covers.get(path))
+            .cloned();
+        let mut back = false;
+        let mut play_all = false;
+        let mut shuffle = false;
+        let mut add_songs = false;
+        let mut delete = false;
+        ui.row()
+            .w_fill()
+            .p(gap::LG)
+            .gap(gap::LG)
+            .items_center()
+            .bg(theme.surface)
+            .rounded(radius::MD)
+            .children(|ui| {
+                if let Some(bitmap) = cover {
+                    ui.image(&bitmap).size(120, 120);
                 } else {
-                    "Delete"
-                };
-                if ui
-                    .button(label)
-                    .icon(IconName::Trash)
-                    .small()
-                    .ghost()
-                    .clicked()
-                {
-                    if self.confirm_delete == Some(*id) {
-                        self.library.remove_playlist(*id);
-                        self.notify(format!("Deleted “{name}”"));
-                        use_navigate(ui).push("/playlists");
-                    } else {
-                        self.confirm_delete = Some(*id);
-                    }
+                    ui.column()
+                        .size(120, 120)
+                        .bg(theme.muted)
+                        .rounded(radius::MD)
+                        .items_center()
+                        .justify_center()
+                        .children(|ui| {
+                            ui.icon(IconName::MusicNote)
+                                .size(40)
+                                .text_color(theme.muted_foreground);
+                        });
                 }
+                ui.column().w_fill().gap(gap::SM).children(|ui| {
+                    ui.text(section.to_uppercase()).text_sm().muted();
+                    ui.heading(&title);
+                    ui.text(format!("{count} tracks · {}", format_duration(total_ms)))
+                        .text_sm()
+                        .muted();
+                    ui.row()
+                        .w_fill()
+                        .gap(gap::SM)
+                        .items_center()
+                        .children(|ui| {
+                            if ui
+                                .button("Play all")
+                                .icon(IconName::Play)
+                                .primary()
+                                .clicked()
+                            {
+                                play_all = true;
+                            }
+                            if ui.button("Shuffle").icon(IconName::Shuffle).clicked() {
+                                shuffle = true;
+                            }
+                            if playlist.is_some() {
+                                if ui.button("Add songs").icon(IconName::Plus).clicked() {
+                                    add_songs = true;
+                                }
+                                let label = if self.confirm_delete
+                                    == playlist.as_ref().map(|&(id, _)| id)
+                                {
+                                    "Confirm delete"
+                                } else {
+                                    "Delete"
+                                };
+                                if ui.button(label).icon(IconName::Trash).ghost().clicked() {
+                                    delete = true;
+                                }
+                            }
+                            ui.spacer();
+                            if ui
+                                .button("Back to")
+                                .icon(IconName::ChevronLeft)
+                                .ghost()
+                                .clicked()
+                            {
+                                back = true;
+                            }
+                        });
+                });
+            });
+        if back {
+            let parent = match section {
+                "Artists" => "/artists",
+                "Albums" => "/albums",
+                "Genres" => "/genres",
+                "Playlists" => "/playlists",
+                "Folders" => "/folders",
+                _ => "/",
+            };
+            use_navigate(ui).push(parent);
+        }
+        if play_all {
+            self.close_search_and_play_all();
+        }
+        if shuffle {
+            if !self.queue.shuffle() {
+                self.queue.toggle_shuffle();
             }
-        });
+            self.close_search_and_play_all();
+        }
+        if add_songs {
+            ui.open_dialog("add-songs");
+        }
+        if delete && let Some((id, name)) = playlist {
+            if self.confirm_delete == Some(id) {
+                self.library.remove_playlist(id);
+                self.notify(format!("Deleted “{name}”"));
+                use_navigate(ui).push("/playlists");
+            } else {
+                self.confirm_delete = Some(id);
+            }
+        }
     }
 
     pub(crate) fn close_search_and_play_all(&mut self) {
