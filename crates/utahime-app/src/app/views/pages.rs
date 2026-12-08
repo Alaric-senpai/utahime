@@ -14,22 +14,26 @@ use crate::design::{DARK, gap, highlight_accent, radius, surfaces, tone_accent};
 impl Utahime {
     pub(crate) fn shell(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        ui.column()
-            .fill()
-            .bg(theme.background)
-            .gap(gap::SM)
-            .children(|ui| {
-                self.top_bar(ui);
-                ui.row().fill().children(|ui| {
-                    self.sidebar(ui);
-                    ui.column()
-                        .fill()
-                        .p(gap::SM)
-                        .bg(theme.background)
-                        .children(|ui| outlet_with(ui, self));
+        ui.row().fill().children(|ui| {
+            ui.column()
+                .fill()
+                .max_w(1600)
+                .justify_self_center()
+                .bg(theme.background)
+                .gap(gap::SM)
+                .children(|ui| {
+                    self.top_bar(ui);
+                    ui.row().fill().children(|ui| {
+                        self.sidebar(ui);
+                        ui.column()
+                            .fill()
+                            .p(gap::SM)
+                            .bg(theme.background)
+                            .children(|ui| outlet_with(ui, self));
+                    });
+                    self.transport(ui);
                 });
-                self.transport(ui);
-            });
+        });
     }
 
     /// A recent-play history view, with jump-back-in cards and a play log.

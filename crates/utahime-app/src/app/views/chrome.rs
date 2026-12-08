@@ -71,6 +71,23 @@ impl Utahime {
                                 format!("/playlists/{}", playlist.id),
                             )
                         };
+                        let cover_path = if row == 0 {
+                            self.index
+                                .latest_playlist_track(LIKED_SONGS_ID)
+                                .ok()
+                                .flatten()
+                                .map(|track| track.path)
+                        } else {
+                            self.index
+                                .latest_playlist_track(playlists[row - 1].id)
+                                .ok()
+                                .flatten()
+                                .map(|track| track.path)
+                        };
+                        if let Some(cover) = cover_path.as_ref() {
+                            self.covers.request(cover);
+                        }
+                        let bitmap = cover_path.as_ref().and_then(|cover| self.covers.get(cover));
                         let active = path == route;
                         let (_, response) = ui
                             .row()
@@ -82,11 +99,15 @@ impl Utahime {
                             .when(active, |style| style.bg(theme.secondary))
                             .hover(|style| style.bg(theme.secondary))
                             .children_with_response(|ui| {
-                                ui.icon(icon).size(20).text_color(if active {
-                                    theme.accent
+                                if let Some(bitmap) = bitmap {
+                                    ui.image(bitmap).size(44, 44);
                                 } else {
-                                    theme.muted_foreground
-                                });
+                                    ui.icon(icon).size(20).text_color(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.muted_foreground
+                                    });
+                                }
                                 ui.column().w_fill().gap(2).children(|ui| {
                                     ui.text(&name).w_fill().truncate().font_medium();
                                     ui.text(&subtitle).text_sm().muted().w_fill().truncate();
