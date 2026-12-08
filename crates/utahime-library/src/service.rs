@@ -4,7 +4,7 @@
 //! read connection, so browsing never waits for a scan. When the worker changes the index it
 //! calls [`Wake`], which the app uses to request a repaint.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -53,6 +53,20 @@ pub enum LibraryCommand {
         track: TrackId,
         /// The new state.
         favourite: bool,
+    },
+    /// Save a preference on the worker thread.
+    SetSetting {
+        /// The preference name.
+        key: String,
+        /// The new value.
+        value: String,
+    },
+    /// Save the track and position to restore at the next launch.
+    SaveLastPlayed {
+        /// The track that was playing.
+        path: PathBuf,
+        /// Its position in milliseconds.
+        position_ms: u64,
     },
     /// Cache the palette extracted from an album cover.
     SavePalette {
@@ -158,6 +172,22 @@ impl LibraryHandle {
         let _ = self
             .commands
             .send(LibraryCommand::SetFavourite { track, favourite });
+    }
+
+    /// Queues storing a preference.
+    pub fn set_setting(&self, key: impl Into<String>, value: impl Into<String>) {
+        let _ = self.commands.send(LibraryCommand::SetSetting {
+            key: key.into(),
+            value: value.into(),
+        });
+    }
+
+    /// Queues saving the last track and its position.
+    pub fn save_last_played(&self, path: &Path, position_ms: u64) {
+        let _ = self.commands.send(LibraryCommand::SaveLastPlayed {
+            path: path.to_path_buf(),
+            position_ms,
+        });
     }
 
     /// Queues caching `palette` for `album`.
@@ -273,6 +303,16 @@ fn run_worker(
                     }
                 }
             }
+            LibraryCommand::SetSetting { key, value } => {
+                if let Err(error) = library.set_setting(&key, &value) {
+                    let _ = events.send(LibraryEvent::Error(error.to_string()));
+                }
+            }
+            LibraryCommand::SaveLastPlayed { path, position_ms } => {
+                if let Err(error) = library.set_last_played(&path, position_ms) {
+                    let _ = events.send(LibraryEvent::Error(error.to_string()));
+                }
+            }
             LibraryCommand::SavePalette { album, palette } => {
                 if let Err(error) = library.save_palette(&album, palette) {
                     let _ = events.send(LibraryEvent::Error(error.to_string()));
@@ -378,7 +418,13 @@ mod tests {
 
         let reader = Library::open(&db).expect("reader");
         let track = reader.all_tracks().expect("tracks").remove(0);
-        let playlist = reader.playlists().expect("playlists")[0].id;
+        let playlist = reader
+            .playlists()
+            .expect("playlists")
+            .into_iter()
+            .find(|playlist| playlist.name == "Mix")
+            .expect("created playlist")
+            .id;
 
         handle.add_to_playlist(playlist, track.id);
         assert!(wait_for(&handle, |event| matches!(
@@ -404,7 +450,14 @@ mod tests {
             event,
             LibraryEvent::PlaylistsChanged
         )));
-        assert!(reader.playlists().expect("playlists").is_empty());
+        assert!(
+            !reader
+                .playlists()
+                .expect("playlists")
+                .iter()
+                .any(|playlist| playlist.name == "Mix"),
+            "Liked Songs stays, user playlists can be deleted"
+        );
     }
 
     #[test]
@@ -437,6 +490,24 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(palette, Palette::from_hex(0x11_22_33, 0x44_55_66));
+    }
+
+    #[test]
+    fn last_played_is_written_by_the_worker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wake = Arc::new(Counter::default());
+        let db = dir.path().join("library.db");
+        let handle = LibraryHandle::spawn(db.clone(), wake).expect("spawn");
+        handle.save_last_played(std::path::Path::new("/music/song.flac"), 12_345);
+        let reader = Library::open(&db).expect("reader");
+        let saved = loop {
+            if let Some(saved) = reader.last_played().expect("read") {
+                break saved;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(saved.path, std::path::Path::new("/music/song.flac"));
+        assert_eq!(saved.position_ms, 12_345);
     }
 
     #[test]

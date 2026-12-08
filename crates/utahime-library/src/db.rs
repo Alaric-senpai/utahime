@@ -28,6 +28,15 @@ pub enum LibraryError {
     Invalid(String),
 }
 
+/// The reserved identity of the Liked Songs playlist.
+///
+/// It is backed by the favourites table instead of a row in `playlists`, so a like is always
+/// reflected in the playlist and the playlist cannot be deleted.
+pub const LIKED_SONGS_ID: i64 = -1;
+
+/// The displayed name of the reserved Liked Songs playlist.
+pub const LIKED_SONGS_NAME: &str = "Liked Songs";
+
 /// A user-created playlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Playlist {
@@ -37,6 +46,15 @@ pub struct Playlist {
     pub name: String,
     /// Number of tracks in the playlist.
     pub track_count: usize,
+}
+
+/// The track and position saved when Utahime last exited or changed tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastPlayed {
+    /// Path of the track that was playing.
+    pub path: PathBuf,
+    /// Position in that track, in milliseconds.
+    pub position_ms: u64,
 }
 
 /// A connection to the library index.
@@ -113,6 +131,10 @@ impl Library {
                  album    TEXT PRIMARY KEY,
                  dominant INTEGER NOT NULL,
                  accent   INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS settings (
+                 key   TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
              );",
         )?;
         Ok(Self { conn })
@@ -408,8 +430,18 @@ impl Library {
         Ok(id)
     }
 
-    /// Every playlist with its track count, sorted by name.
+    /// Every playlist with its track count.
+    ///
+    /// Liked Songs comes first; user playlists follow, sorted by name.
     pub fn playlists(&self) -> Result<Vec<Playlist>, LibraryError> {
+        let liked_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM favourites", [], |row| row.get(0))?;
+        let mut playlists = vec![Playlist {
+            id: LIKED_SONGS_ID,
+            name: LIKED_SONGS_NAME.to_owned(),
+            track_count: liked_count.max(0) as usize,
+        }];
         let mut statement = self.conn.prepare(
             "SELECT p.id, p.name, COUNT(pt.track_id)
              FROM playlists p
@@ -424,7 +456,8 @@ impl Library {
                 track_count: row.get::<_, i64>(2)?.max(0) as usize,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        playlists.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        Ok(playlists)
     }
 
     /// Appends `track` to a playlist. A track already in the playlist stays where it is.
@@ -452,7 +485,12 @@ impl Library {
     }
 
     /// Tracks in a playlist, in the order they were added.
+    ///
+    /// Liked Songs resolves to the favourites table in like order.
     pub fn playlist_tracks(&self, playlist_id: i64) -> Result<Vec<Track>, LibraryError> {
+        if playlist_id == LIKED_SONGS_ID {
+            return self.favourites();
+        }
         let mut statement = self.conn.prepare(&format!(
             "SELECT {TRACK_COLUMNS_T} FROM playlist_tracks pt
              JOIN tracks t ON t.id = pt.track_id
@@ -463,12 +501,43 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// The most recently added track, used as the playlist's cover.
+    pub fn latest_playlist_track(&self, playlist_id: i64) -> Result<Option<Track>, LibraryError> {
+        let sql = if playlist_id == LIKED_SONGS_ID {
+            format!(
+                "SELECT {TRACK_COLUMNS_T} FROM favourites f
+                 JOIN tracks t ON t.id = f.track_id
+                 ORDER BY f.added_at DESC, t.id DESC LIMIT 1"
+            )
+        } else {
+            format!(
+                "SELECT {TRACK_COLUMNS_T} FROM playlist_tracks pt
+                 JOIN tracks t ON t.id = pt.track_id
+                 WHERE pt.playlist_id = ?1
+                 ORDER BY pt.position DESC, pt.rowid DESC LIMIT 1"
+            )
+        };
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = if playlist_id == LIKED_SONGS_ID {
+            statement.query_map([], row_to_track)?
+        } else {
+            statement.query_map(params![playlist_id], row_to_track)?
+        };
+        Ok(rows
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .next())
+    }
+
     /// Removes one track from a playlist, keeping the order of the rest.
     pub fn remove_from_playlist(
         &mut self,
         playlist_id: i64,
         track: TrackId,
     ) -> Result<bool, LibraryError> {
+        if playlist_id == LIKED_SONGS_ID {
+            return self.set_favourite(track, false);
+        }
         let removed = self.conn.execute(
             "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
             params![playlist_id, track.0],
@@ -476,12 +545,66 @@ impl Library {
         Ok(removed > 0)
     }
 
-    /// Deletes a playlist and its membership rows.
+    /// Deletes a playlist and its membership rows. Liked Songs is permanent.
     pub fn remove_playlist(&mut self, playlist_id: i64) -> Result<bool, LibraryError> {
+        if playlist_id == LIKED_SONGS_ID {
+            return Ok(false);
+        }
         let removed = self
             .conn
             .execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
         Ok(removed > 0)
+    }
+
+    /// Reads a stored preference.
+    pub fn setting(&self, key: &str) -> Result<Option<String>, LibraryError> {
+        let value = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    /// Stores or replaces a preference.
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<(), LibraryError> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// The last track and position, if one was saved.
+    pub fn last_played(&self) -> Result<Option<LastPlayed>, LibraryError> {
+        let Some(path) = self.setting("last_played_path")? else {
+            return Ok(None);
+        };
+        let position_ms = self
+            .setting("last_played_position_ms")?
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        Ok(Some(LastPlayed {
+            path: PathBuf::from(path),
+            position_ms,
+        }))
+    }
+
+    /// Saves the track and position to restore on the next launch.
+    pub fn set_last_played(&mut self, path: &Path, position_ms: u64) -> Result<(), LibraryError> {
+        self.set_setting("last_played_path", &path.to_string_lossy())?;
+        self.set_setting("last_played_position_ms", &position_ms.to_string())
+    }
+
+    /// Forgets the saved playback position.
+    pub fn clear_last_played(&mut self) -> Result<(), LibraryError> {
+        self.conn
+            .execute("DELETE FROM settings WHERE key LIKE 'last_played_%'", [])?;
+        Ok(())
     }
 }
 
@@ -782,9 +905,11 @@ mod tests {
             .expect("duplicate add is a no-op");
 
         let playlists = library.playlists().expect("playlists");
-        assert_eq!(playlists.len(), 1);
-        assert_eq!(playlists[0].name, "Road trip");
-        assert_eq!(playlists[0].track_count, 2);
+        let road_trip = playlists
+            .iter()
+            .find(|playlist| playlist.name == "Road trip")
+            .expect("road trip playlist");
+        assert_eq!(road_trip.track_count, 2);
 
         let members = library.playlist_tracks(id).expect("members");
         let titles: Vec<&str> = members.iter().map(|track| track.title.as_str()).collect();
@@ -811,10 +936,19 @@ mod tests {
         library
             .add_to_playlist(id, alpha.id)
             .expect("add before folder removal");
-        assert_eq!(library.playlists().expect("count")[0].track_count, 1);
+        let ephemeral = |library: &Library| {
+            library
+                .playlists()
+                .expect("playlists")
+                .into_iter()
+                .find(|playlist| playlist.name == "Ephemeral")
+                .expect("ephemeral playlist")
+                .track_count
+        };
+        assert_eq!(ephemeral(&library), 1);
         library.remove_folder(dir.path()).expect("remove folder");
         assert_eq!(
-            library.playlists().expect("after cascade")[0].track_count,
+            ephemeral(&library),
             0,
             "deleting a track clears its playlist membership"
         );
@@ -840,11 +974,17 @@ mod tests {
         library
             .set_setting("theme", "night")
             .expect("store setting");
-        assert_eq!(library.setting("theme").expect("read").as_deref(), Some("night"));
+        assert_eq!(
+            library.setting("theme").expect("read").as_deref(),
+            Some("night")
+        );
         library
             .set_setting("theme", "day")
             .expect("replace setting");
-        assert_eq!(library.setting("theme").expect("read").as_deref(), Some("day"));
+        assert_eq!(
+            library.setting("theme").expect("read").as_deref(),
+            Some("day")
+        );
     }
 
     #[test]
@@ -852,7 +992,7 @@ mod tests {
         let mut library = Library::open_in_memory().expect("open");
         assert!(library.last_played().expect("missing").is_none());
         library
-            .set_last_played("/music/song.flac", 42_000)
+            .set_last_played(Path::new("/music/song.flac"), 42_000)
             .expect("store");
         let saved = library.last_played().expect("read").expect("present");
         assert_eq!(saved.path, Path::new("/music/song.flac"));
@@ -899,10 +1039,7 @@ mod tests {
             .remove_from_playlist(LIKED_SONGS_ID, alpha.id)
             .expect("remove from liked");
         assert!(
-            !library
-                .favourite_ids()
-                .expect("ids")
-                .contains(&alpha.id.0),
+            !library.favourite_ids().expect("ids").contains(&alpha.id.0),
             "removing from Liked Songs unlikes the track"
         );
     }

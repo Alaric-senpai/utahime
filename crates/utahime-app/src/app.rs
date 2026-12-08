@@ -17,7 +17,10 @@ use utahime_audio::{
 };
 use utahime_core::{Queue, Repeat, Track, TrackId, UNKNOWN_ALBUM, format_duration};
 use utahime_library::theme::{Palette, theme_colors};
-use utahime_library::{Library, LibraryEvent, LibraryHandle, Playlist, Wake};
+use utahime_library::{
+    LIKED_SONGS_ID, LIKED_SONGS_NAME, LastPlayed, Library, LibraryEvent, LibraryHandle, Playlist,
+    Wake,
+};
 
 use crate::covers::CoverLoader;
 use crate::lyrics::LyricsLoader;
@@ -132,6 +135,8 @@ pub struct Utahime {
     seek_ms: f64,
     volume: f32,
     last_seek: Instant,
+    /// Last time the playback position was written to the index.
+    last_saved: Instant,
     /// The tone, stereo, and speed settings sent to the player.
     dsp: DspSettings,
     /// The preset the curve came from, or `None` once a band was moved by hand.
@@ -209,6 +214,7 @@ impl Utahime {
             seek_ms: 0.0,
             volume: 1.0,
             last_seek: Instant::now() - Duration::from_secs(1),
+            last_saved: Instant::now(),
             dsp: DspSettings::default(),
             equalizer_preset: Some(EqualizerPreset::Flat),
             preset_options: preset_options(),
@@ -233,7 +239,44 @@ impl Utahime {
             confirm_remove_folder: None,
         };
         app.refresh();
+        app.restore_last_played();
         Ok(app)
+    }
+
+    /// Restores the track and position saved by the previous session.
+    fn restore_last_played(&mut self) {
+        let Ok(Some(saved)) = self.index.last_played() else {
+            return;
+        };
+        let Some((index, position_ms)) = resume_candidate(&saved, &self.songs) else {
+            return;
+        };
+        let track = self.songs[index].clone();
+        self.queue.reset(self.songs.clone(), index);
+        self.adopt_track(&track);
+        self.player.set_volume(self.volume);
+        self.player.set_dsp(self.dsp);
+        self.player.play(track.path.clone());
+        self.player.seek(position_ms);
+        self.position_ms = position_ms;
+        self.seek_ms = position_ms as f64;
+        self.refresh_next();
+        self.last_saved = Instant::now();
+    }
+
+    /// Persists the position while playing, throttled to a few writes a minute.
+    fn save_last_played(&mut self, force: bool) {
+        if self.state != PlayerState::Playing && !force {
+            return;
+        }
+        if !force && self.last_saved.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        let Some(track) = self.now_playing.as_ref() else {
+            return;
+        };
+        self.last_saved = Instant::now();
+        self.library.save_last_played(&track.path, self.position_ms);
     }
 
     /// Reloads browse data from the index. Runs after a scan or a removal.
@@ -344,6 +387,7 @@ impl Utahime {
     }
 
     fn start(&mut self, track: Track) {
+        self.save_last_played(true);
         self.adopt_track(&track);
         self.player.set_volume(self.volume);
         self.player.set_dsp(self.dsp);
@@ -440,6 +484,7 @@ impl Utahime {
 
     fn pause(&mut self) {
         if self.state == PlayerState::Playing {
+            self.save_last_played(true);
             self.player.pause();
             self.state = PlayerState::Paused;
         }
@@ -459,6 +504,7 @@ impl Utahime {
     /// Stops playback but keeps the current track loaded, so play resumes it.
     fn stop(&mut self) {
         if self.state != PlayerState::Stopped {
+            self.save_last_played(true);
             self.player.pause();
             self.player.seek(0);
             self.position_ms = 0;
@@ -505,10 +551,10 @@ impl Utahime {
         let favourite = !self.favourite_ids.contains(&track.0);
         if favourite {
             self.favourite_ids.insert(track.0);
-            self.notify(format!("Added “{title}” to favourites"));
+            self.notify(format!("Added “{title}” to Liked Songs"));
         } else {
             self.favourite_ids.remove(&track.0);
-            self.notify(format!("Removed “{title}” from favourites"));
+            self.notify(format!("Removed “{title}” from Liked Songs"));
         }
         self.library.set_favourite(track, favourite);
     }
@@ -567,6 +613,7 @@ impl Utahime {
                 PlayerEvent::Error(error) => self.report(error),
             }
         }
+        self.save_last_played(false);
 
         for event in self.library.drain() {
             match event {
@@ -738,7 +785,7 @@ impl Utahime {
                     self.close_group();
                 }
                 if ui
-                    .sidebar_item(&mut self.view, View::Favourites, "Favourites")
+                    .sidebar_item(&mut self.view, View::Favourites, LIKED_SONGS_NAME)
                     .icon(IconName::Heart)
                     .clicked()
                 {
@@ -881,7 +928,7 @@ impl Utahime {
                 }
                 View::Favourites => {
                     let count = self.favourites.len();
-                    self.header(ui, "Favourites", count, "Search favourites");
+                    self.header(ui, LIKED_SONGS_NAME, count, "Search Liked Songs");
                     self.track_list(ui);
                 }
                 View::Artists => {
@@ -1454,6 +1501,11 @@ impl Utahime {
         }
         if let Some((track, title)) = add {
             match (target, target_name.as_deref()) {
+                (Some(LIKED_SONGS_ID), _) => {
+                    self.library.set_favourite(track, true);
+                    self.favourite_ids.insert(track.0);
+                    self.notify(format!("Added “{title}” to Liked Songs"));
+                }
                 (Some(playlist), Some(name)) => {
                     self.library.add_to_playlist(playlist, track);
                     self.notify(format!("Added “{title}” to “{name}”"));
@@ -1464,7 +1516,12 @@ impl Utahime {
         if let Some((track, title)) = remove
             && let Some(playlist) = remove_from
         {
-            self.library.remove_from_playlist(playlist, track);
+            if playlist == LIKED_SONGS_ID {
+                self.library.set_favourite(track, false);
+                self.favourite_ids.remove(&track.0);
+            } else {
+                self.library.remove_from_playlist(playlist, track);
+            }
             self.notify(format!("Removed “{title}” from the playlist"));
         }
 
@@ -1976,6 +2033,13 @@ impl App for Utahime {
 }
 
 /// The equalizer presets offered in the sound sheet, with a hand-tuned option.
+/// Finds the saved track in `tracks` and clamps its position to the track duration.
+fn resume_candidate(saved: &LastPlayed, tracks: &[Track]) -> Option<(usize, u64)> {
+    let index = tracks.iter().position(|track| track.path == saved.path)?;
+    let position_ms = saved.position_ms.min(tracks[index].duration_ms);
+    Some((index, position_ms))
+}
+
 fn preset_options() -> Vec<(Option<EqualizerPreset>, &'static str)> {
     let mut options = vec![(None, "Custom")];
     options.extend(EqualizerPreset::ALL.map(|preset| (Some(preset), preset.name())));
@@ -2164,6 +2228,44 @@ mod tests {
         assert_eq!(lyric_scroll_target(0), 0.0);
         assert_eq!(lyric_scroll_target(3), 0.0);
         assert_eq!(lyric_scroll_target(5), 2.0 * LYRIC_ROW_HEIGHT);
+    }
+
+    #[test]
+    fn resume_finds_the_saved_track_and_clamps_its_position() {
+        let first = Track::new(
+            TrackId(1),
+            "/music/first.mp3",
+            "First",
+            "Artist",
+            "Album",
+            None,
+            1_000,
+        );
+        let second = Track::new(
+            TrackId(2),
+            "/music/second.mp3",
+            "Second",
+            "Artist",
+            "Album",
+            None,
+            10_000,
+        );
+        let tracks = [first, second];
+        let saved = LastPlayed {
+            path: PathBuf::from("/music/second.mp3"),
+            position_ms: 4_500,
+        };
+        assert_eq!(resume_candidate(&saved, &tracks), Some((1, 4_500)));
+        let too_far = LastPlayed {
+            path: PathBuf::from("/music/second.mp3"),
+            position_ms: 99_000,
+        };
+        assert_eq!(resume_candidate(&too_far, &tracks), Some((1, 10_000)));
+        let missing = LastPlayed {
+            path: PathBuf::from("/music/gone.mp3"),
+            position_ms: 100,
+        };
+        assert_eq!(resume_candidate(&missing, &tracks), None);
     }
 
     fn wait_for_lyrics(loader: &mut LyricsLoader) {
