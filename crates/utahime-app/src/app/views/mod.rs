@@ -7,3 +7,4 @@ mod now_playing;
 mod pages;
 pub(crate) mod router;
 mod sound;
+mod tools;

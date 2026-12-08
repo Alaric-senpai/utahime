@@ -20,7 +20,7 @@ use utahime_core::{Queue, Repeat, Track, TrackId, UNKNOWN_ALBUM, format_duration
 use utahime_library::theme::Palette;
 use utahime_library::{
     LIKED_SONGS_ID, LIKED_SONGS_NAME, LastPlayed, Library, LibraryEvent, LibraryHandle, Playlist,
-    Wake,
+    Wake, read_tags,
 };
 use utahime_theme::Rgb;
 
@@ -190,6 +190,18 @@ pub struct Utahime {
     notice: Option<String>,
     confirm_delete: Option<i64>,
     confirm_remove_folder: Option<PathBuf>,
+    /// Fields currently shown in the tag editor.
+    tag_title: String,
+    tag_artist: String,
+    tag_album: String,
+    tag_genre: String,
+    tag_lyrics: String,
+    /// Tracks the tag editor will change.
+    tag_paths: Vec<PathBuf>,
+    /// Apply the edit to every track in the current list.
+    tag_batch: bool,
+    /// A cover chosen for the edited tracks.
+    cover_image: Option<PathBuf>,
 }
 
 impl Utahime {
@@ -274,6 +286,14 @@ impl Utahime {
             notice: None,
             confirm_delete: None,
             confirm_remove_folder: None,
+            tag_title: String::new(),
+            tag_artist: String::new(),
+            tag_album: String::new(),
+            tag_genre: String::new(),
+            tag_lyrics: String::new(),
+            tag_paths: Vec::new(),
+            tag_batch: false,
+            cover_image: None,
         };
         app.refresh();
         app.restore_last_played();
@@ -841,6 +861,8 @@ impl App for Utahime {
         }
         views::router::show(self, ui);
         self.sound_sheet(ui);
+        self.tag_sheet(ui);
+        self.playlist_dialog(ui);
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {

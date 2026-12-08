@@ -306,7 +306,6 @@ impl Utahime {
                 .w(220);
         });
 
-        let mut create = false;
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             if ui
                 .button("Create playlist")
@@ -314,22 +313,12 @@ impl Utahime {
                 .primary()
                 .clicked()
             {
-                create = true;
+                ui.open_dialog("create-playlist");
             }
             ui.text("Choose a playlist above a track list to add songs to it.")
                 .text_sm()
                 .muted();
         });
-        if create {
-            let name = self.new_playlist.trim().to_owned();
-            if name.is_empty() {
-                self.report("A playlist needs a name.");
-            } else {
-                self.library.create_playlist(name.clone());
-                self.new_playlist.clear();
-                self.notify(format!("Created “{name}”"));
-            }
-        }
 
         if self.playlists.is_empty() {
             ui.text("No playlists yet.")
@@ -356,9 +345,21 @@ impl Utahime {
                     .rounded(6)
                     .hover(|style| style.bg(theme.background.mix(theme.foreground, 0.05)))
                     .children_with_response(|ui| {
-                        ui.icon(IconName::List)
-                            .size(18)
-                            .text_color(theme.muted_foreground);
+                        let cover_track =
+                            self.index.latest_playlist_track(playlist.id).ok().flatten();
+                        if let Some(track) = &cover_track {
+                            self.covers.request(&track.path);
+                        }
+                        if let Some(bitmap) = cover_track
+                            .as_ref()
+                            .and_then(|track| self.covers.get(&track.path))
+                        {
+                            ui.image(bitmap).size(36, 36);
+                        } else {
+                            ui.icon(IconName::List)
+                                .size(18)
+                                .text_color(theme.muted_foreground);
+                        }
                         ui.column().w_fill().gap(1).children(|ui| {
                             ui.text(&playlist.name).w_fill().truncate().font_medium();
                             ui.text(count_label(playlist.track_count)).text_sm().muted();
@@ -388,8 +389,8 @@ impl Utahime {
                 Err(error) => self.report(error.to_string()),
             }
         }
-        if let Some((id, name)) = open {
-            self.open_group(Group::Playlist { id, name });
+        if let Some((id, _)) = open {
+            self.router.push(format!("/playlists/{id}"));
         }
     }
 

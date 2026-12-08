@@ -101,7 +101,7 @@ impl Utahime {
                 ui.separator();
                 ui.row().w_fill().items_center().children(|ui| {
                     if ui.button("Tags").small().ghost().clicked() {
-                        ui.open_dialog("edit-tags");
+                        self.open_tag_editor(ui);
                     }
                     if ui.button("EQ").small().ghost().clicked() {
                         use_navigate(ui).push("/equalizer");
@@ -304,6 +304,36 @@ impl Utahime {
                         .text_color(theme.muted_foreground);
                     if ui.slider(&mut self.volume, 0.0..=1.0).w(90).changed() {
                         self.player.set_volume(self.volume);
+                    }
+                    if ui
+                        .button("Lyrics")
+                        .icon(IconName::Highlight)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .clicked()
+                    {
+                        self.show_lyrics = !self.show_lyrics;
+                    }
+                    if ui
+                        .button("Equalizer")
+                        .icon(IconName::Settings)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .clicked()
+                    {
+                        use_navigate(ui).push("/equalizer");
+                    }
+                    if ui
+                        .button("Mini player")
+                        .icon(IconName::FloatingWindow)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .clicked()
+                    {
+                        self.open_mini(ui);
                     }
                 });
             });

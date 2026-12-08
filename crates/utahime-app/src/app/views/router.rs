@@ -3,10 +3,12 @@
 //! Every screen has a URL, so back/forward works and a screen can be opened directly. The
 //! router lives on [`Utahime`], making it available to background threads and to every window.
 
-use cpui::Ui;
+use cpui::{IconName, Ui};
+use cpui_router::use_navigate;
 use cpui_router::{Route, Routes, use_params};
 
 use super::super::{Group, Utahime, View};
+use crate::design::{gap, radius};
 
 /// Builds and shows the route tree for the current frame.
 pub(crate) fn show(app: &mut Utahime, ui: &mut Ui<'_>) {
@@ -75,7 +77,102 @@ impl Utahime {
 
     pub(crate) fn home_page(&mut self, ui: &mut Ui<'_>) {
         self.enter_view(View::Songs);
-        self.content(ui);
+        let theme = ui.theme();
+        let quick: Vec<_> = self.songs.iter().take(3).cloned().collect();
+        ui.column().fill().gap(gap::LG).children(|ui| {
+            ui.row()
+                .w_fill()
+                .gap(gap::SM)
+                .items_center()
+                .children(|ui| {
+                    for (label, route) in [
+                        ("All", "/"),
+                        ("Songs", "/songs"),
+                        ("Albums", "/albums"),
+                        ("Playlists", "/playlists"),
+                    ] {
+                        if ui.button(label).small().ghost().clicked() {
+                            use_navigate(ui).push(route);
+                        }
+                    }
+                    ui.spacer();
+                    ui.text("Recently played").text_sm().muted().w(120);
+                    if ui
+                        .button("List")
+                        .icon(IconName::List)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .clicked()
+                    {
+                        self.notify("List view");
+                    }
+                    if ui
+                        .button("Grid")
+                        .icon(IconName::Table)
+                        .small()
+                        .ghost()
+                        .icon_only()
+                        .clicked()
+                    {
+                        self.notify("Grid view");
+                    }
+                });
+            if !quick.is_empty() {
+                ui.row().w_fill().gap(gap::SM).children(|ui| {
+                    for track in quick {
+                        let active = self
+                            .now_playing
+                            .as_ref()
+                            .is_some_and(|now| now.id == track.id);
+                        let (_, response) = ui
+                            .row()
+                            .w_fill()
+                            .h(56)
+                            .p(gap::SM)
+                            .gap(gap::MD)
+                            .items_center()
+                            .bg(theme.surface)
+                            .rounded(radius::MD)
+                            .children_with_response(|ui| {
+                                self.covers.request(&track.path);
+                                if let Some(bitmap) = self.covers.get(&track.path) {
+                                    ui.image(bitmap).w(44).h(44);
+                                } else {
+                                    ui.icon(IconName::MusicNote)
+                                        .size(20)
+                                        .text_color(theme.muted_foreground);
+                                }
+                                ui.text(&track.title).w_fill().truncate().font_medium();
+                                if active {
+                                    if ui
+                                        .button("Pause")
+                                        .icon(IconName::Pause)
+                                        .small()
+                                        .primary()
+                                        .icon_only()
+                                        .clicked()
+                                    {
+                                        self.toggle();
+                                    }
+                                } else if ui
+                                    .button("Play")
+                                    .icon(IconName::Play)
+                                    .small()
+                                    .primary()
+                                    .icon_only()
+                                    .clicked()
+                                {
+                                    self.queue.reset(vec![track.clone()], 0);
+                                    self.start_current();
+                                }
+                            });
+                        let _ = response;
+                    }
+                });
+            }
+            self.track_list(ui);
+        });
     }
 
     pub(crate) fn songs_page(&mut self, ui: &mut Ui<'_>) {

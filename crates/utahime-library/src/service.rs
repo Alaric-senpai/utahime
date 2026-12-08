@@ -15,6 +15,7 @@ use utahime_theme::Palette;
 
 use crate::db::{Library, LibraryError};
 use crate::scan::ScanReport;
+use crate::tags::{TagEdit, write_cover, write_tags};
 
 /// Something that can ask the UI to repaint.
 pub trait Wake: Send + Sync + 'static {
@@ -67,6 +68,20 @@ pub enum LibraryCommand {
         path: PathBuf,
         /// Its position in milliseconds.
         position_ms: u64,
+    },
+    /// Apply tag edits to one audio file, then refresh its index row.
+    WriteTags {
+        /// The audio file.
+        path: PathBuf,
+        /// The filled-in fields.
+        edit: TagEdit,
+    },
+    /// Replace the embedded cover of one audio file.
+    WriteCover {
+        /// The audio file.
+        path: PathBuf,
+        /// The image file to embed.
+        image: PathBuf,
     },
     /// Cache the palette extracted from an album cover.
     SavePalette {
@@ -188,6 +203,18 @@ impl LibraryHandle {
             path: path.to_path_buf(),
             position_ms,
         });
+    }
+
+    /// Queues writing tags to `path`.
+    pub fn write_tags(&self, path: PathBuf, edit: TagEdit) {
+        let _ = self.commands.send(LibraryCommand::WriteTags { path, edit });
+    }
+
+    /// Queues replacing the cover of `path` with `image`.
+    pub fn write_cover(&self, path: PathBuf, image: PathBuf) {
+        let _ = self
+            .commands
+            .send(LibraryCommand::WriteCover { path, image });
     }
 
     /// Queues caching `palette` for `album`.
@@ -313,6 +340,28 @@ fn run_worker(
                     let _ = events.send(LibraryEvent::Error(error.to_string()));
                 }
             }
+            LibraryCommand::WriteTags { path, edit } => match write_tags(&path, &edit) {
+                Ok(()) => {
+                    if let Some(folder) = path.parent() {
+                        let _ = library.scan_folder(folder);
+                    }
+                    let _ = events.send(LibraryEvent::LibraryChanged);
+                }
+                Err(error) => {
+                    let _ = events.send(LibraryEvent::Error(error.to_string()));
+                }
+            },
+            LibraryCommand::WriteCover { path, image } => match write_cover(&path, &image) {
+                Ok(()) => {
+                    if let Some(folder) = path.parent() {
+                        let _ = library.scan_folder(folder);
+                    }
+                    let _ = events.send(LibraryEvent::LibraryChanged);
+                }
+                Err(error) => {
+                    let _ = events.send(LibraryEvent::Error(error.to_string()));
+                }
+            },
             LibraryCommand::SavePalette { album, palette } => {
                 if let Err(error) = library.save_palette(&album, palette) {
                     let _ = events.send(LibraryEvent::Error(error.to_string()));
