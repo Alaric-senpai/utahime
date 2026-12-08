@@ -1,0 +1,629 @@
+//! View methods for the browse screens.
+//! Split out of `app.rs` so each screen stays small and reviewable.
+
+use crate::app::*;
+
+impl Utahime {
+    pub(crate) fn content(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.column()
+            .fill()
+            .p(16)
+            .gap(12)
+            .children(|ui| match self.view {
+                View::Songs => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Songs");
+                    } else {
+                        let count = self.songs.len();
+                        self.header(ui, "Songs", count, "Search songs");
+                    }
+                    self.track_list(ui);
+                }
+                View::Favourites => {
+                    let count = self.favourites.len();
+                    self.header(ui, LIKED_SONGS_NAME, count, "Search Liked Songs");
+                    self.track_list(ui);
+                }
+                View::Artists => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Artists");
+                        self.track_list(ui);
+                    } else {
+                        let count = self.artists.len();
+                        self.header(ui, "Artists", count, "");
+                        let names = self.artists.clone();
+                        let mut open = None;
+                        ui.list(names.len()).row_height(38).fill().show(|ui, row| {
+                            let name = &names[row];
+                            if group_row(ui, &theme, IconName::User, name, "") {
+                                open = Some(Group::Artist(name.clone()));
+                            }
+                        });
+                        if let Some(group) = open {
+                            self.open_group(group);
+                        }
+                    }
+                }
+                View::Albums => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Albums");
+                        self.track_list(ui);
+                    } else {
+                        let count = self.albums.len();
+                        self.header(ui, "Albums", count, "");
+                        let names = self.albums.clone();
+                        let mut open = None;
+                        ui.list(names.len()).row_height(38).fill().show(|ui, row| {
+                            let name = &names[row];
+                            if group_row(ui, &theme, IconName::Headphones, name, "") {
+                                open = Some(Group::Album(name.clone()));
+                            }
+                        });
+                        if let Some(group) = open {
+                            self.open_group(group);
+                        }
+                    }
+                }
+                View::Genres => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Genres");
+                        self.track_list(ui);
+                    } else {
+                        let count = self.genres.len();
+                        self.header(ui, "Genres", count, "");
+                        let names = self.genres.clone();
+                        let mut open = None;
+                        ui.list(names.len()).row_height(38).fill().show(|ui, row| {
+                            let name = &names[row];
+                            if group_row(ui, &theme, IconName::Tag, name, "") {
+                                open = Some(Group::Genre(name.clone()));
+                            }
+                        });
+                        if let Some(group) = open {
+                            self.open_group(group);
+                        }
+                    }
+                }
+                View::Playlists => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Playlists");
+                        self.track_list(ui);
+                    } else {
+                        self.playlists_page(ui);
+                    }
+                }
+                View::Folders => {
+                    if self.drill.is_some() {
+                        self.drill_header(ui, "Folders");
+                        self.track_list(ui);
+                    } else {
+                        let count = self.folders.len();
+                        self.header(ui, "Folders", count, "");
+                        let folders = self.folders.clone();
+                        let confirming = self.confirm_remove_folder.clone();
+                        let mut open = None;
+                        let mut remove = None;
+                        ui.list(folders.len())
+                            .row_height(46)
+                            .fill()
+                            .show(|ui, row| {
+                                let path = &folders[row];
+                                let name = display_name(path);
+                                let parent = path
+                                    .parent()
+                                    .map(|parent| parent.display().to_string())
+                                    .unwrap_or_default();
+                                let confirming_this = confirming.as_ref() == Some(path);
+                                let (remove_clicked, response) = ui
+                                    .row()
+                                    .fill()
+                                    .px(10)
+                                    .gap(10)
+                                    .items_center()
+                                    .rounded(6)
+                                    .hover(|style| {
+                                        style.bg(theme.background.mix(theme.foreground, 0.05))
+                                    })
+                                    .children_with_response(|ui| {
+                                        ui.icon(IconName::Folder)
+                                            .size(18)
+                                            .text_color(theme.muted_foreground);
+                                        ui.column().w_fill().gap(1).children(|ui| {
+                                            ui.text(&name).w_fill().truncate().font_medium();
+                                            ui.text(&parent).text_sm().muted().w_fill().truncate();
+                                        });
+                                        ui.button("Remove folder")
+                                            .icon(IconName::Trash)
+                                            .small()
+                                            .ghost()
+                                            .icon_only()
+                                            .tooltip(if confirming_this {
+                                                "Press again to remove it from the library"
+                                            } else {
+                                                "Remove this folder from the library"
+                                            })
+                                            .clicked()
+                                    });
+                                if remove_clicked {
+                                    remove = Some(path.clone());
+                                } else if response.clicked() || response.double_clicked() {
+                                    open = Some(Group::Folder(path.clone()));
+                                }
+                            });
+                        if let Some(group) = open {
+                            self.open_group(group);
+                        }
+                        if let Some(path) = remove {
+                            if self.confirm_remove_folder.as_ref() == Some(&path) {
+                                self.library.remove_folder(path);
+                                self.confirm_remove_folder = None;
+                                self.notify("Removing the folder from the library…");
+                            } else {
+                                self.confirm_remove_folder = Some(path);
+                                self.notify(
+                                    "Press the bin again to remove the folder from the library. \
+                                     Files stay on disk.",
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
+    pub(crate) fn header(&mut self, ui: &mut Ui<'_>, title: &str, count: usize, search_hint: &str) {
+        ui.row().w_fill().gap(12).items_center().children(|ui| {
+            ui.heading(title);
+            ui.text(count_label(count)).text_sm().muted();
+            ui.spacer();
+            if !search_hint.is_empty()
+                && ui
+                    .text_input(&mut self.search)
+                    .placeholder(search_hint)
+                    .w(240)
+                    .changed()
+            {
+                self.rebuild_visible();
+            }
+        });
+        if self.visible.is_empty() && !self.songs.is_empty() && !self.search.trim().is_empty() {
+            ui.text("No tracks match the search.").muted();
+        }
+    }
+
+    pub(crate) fn drill_header(&mut self, ui: &mut Ui<'_>, fallback: &str) {
+        let title = match &self.drill {
+            Some(Group::Artist(name)) | Some(Group::Album(name)) | Some(Group::Genre(name)) => {
+                name.clone()
+            }
+            Some(Group::Playlist { name, .. }) => name.clone(),
+            Some(Group::Folder(path)) => display_name(path),
+            None => fallback.to_owned(),
+        };
+        let section = match &self.drill {
+            Some(Group::Artist(_)) => "Artists",
+            Some(Group::Album(_)) => "Albums",
+            Some(Group::Genre(_)) => "Genres",
+            Some(Group::Playlist { .. }) => "Playlists",
+            Some(Group::Folder(_)) => "Folders",
+            None => fallback,
+        };
+        let playlist = match &self.drill {
+            Some(Group::Playlist { id, name }) => Some((*id, name.clone())),
+            _ => None,
+        };
+        ui.row().w_fill().gap(12).items_center().children(|ui| {
+            if ui
+                .button(section)
+                .icon(IconName::ChevronLeft)
+                .ghost()
+                .clicked()
+            {
+                self.close_group();
+            }
+            ui.heading(&title);
+            let count = self.drill_tracks.len();
+            ui.text(count_label(count)).text_sm().muted();
+            ui.spacer();
+            if ui
+                .button("Play all")
+                .icon(IconName::Play)
+                .primary()
+                .clicked()
+            {
+                self.close_search_and_play_all();
+            }
+            if let Some((id, name)) = &playlist {
+                let label = if self.confirm_delete == Some(*id) {
+                    "Confirm delete"
+                } else {
+                    "Delete"
+                };
+                if ui
+                    .button(label)
+                    .icon(IconName::Trash)
+                    .small()
+                    .ghost()
+                    .clicked()
+                {
+                    if self.confirm_delete == Some(*id) {
+                        self.library.remove_playlist(*id);
+                        self.notify(format!("Deleted “{name}”"));
+                        self.close_group();
+                    } else {
+                        self.confirm_delete = Some(*id);
+                    }
+                }
+            }
+        });
+    }
+
+    pub(crate) fn close_search_and_play_all(&mut self) {
+        self.search.clear();
+        self.rebuild_visible();
+        if let Some(&first) = self.visible.first() {
+            self.play_base_index(first);
+        }
+    }
+
+    /// The playlist tracks are appended to, when the choice still exists.
+    pub(crate) fn playlist_target(&self) -> Option<i64> {
+        self.playlists
+            .iter()
+            .any(|playlist| playlist.id == self.playlist_choice)
+            .then_some(self.playlist_choice)
+    }
+
+    pub(crate) fn playlist_bar(&mut self, ui: &mut Ui<'_>) {
+        if self.playlists.is_empty() {
+            return;
+        }
+        let options: Vec<(i64, String)> = self
+            .playlists
+            .iter()
+            .map(|playlist| (playlist.id, playlist.name.clone()))
+            .collect();
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text("Add tracks to").text_sm().muted();
+            ui.select(&mut self.playlist_choice, &options)
+                .small()
+                .w(180);
+            ui.text("then press + on a row.").text_sm().muted();
+        });
+    }
+
+    /// The list of playlists, with creation and a play shortcut.
+    pub(crate) fn playlists_page(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.row().w_fill().gap(12).items_center().children(|ui| {
+            ui.heading("Playlists");
+            let count = self.playlists.len();
+            ui.text(playlist_count_label(count)).text_sm().muted();
+            ui.spacer();
+            ui.text_input(&mut self.new_playlist)
+                .placeholder("New playlist name")
+                .w(220);
+        });
+
+        let mut create = false;
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if ui
+                .button("Create playlist")
+                .icon(IconName::Plus)
+                .primary()
+                .clicked()
+            {
+                create = true;
+            }
+            ui.text("Choose a playlist above a track list to add songs to it.")
+                .text_sm()
+                .muted();
+        });
+        if create {
+            let name = self.new_playlist.trim().to_owned();
+            if name.is_empty() {
+                self.report("A playlist needs a name.");
+            } else {
+                self.library.create_playlist(name.clone());
+                self.new_playlist.clear();
+                self.notify(format!("Created “{name}”"));
+            }
+        }
+
+        if self.playlists.is_empty() {
+            ui.text("No playlists yet.")
+                .muted()
+                .w_fill()
+                .text_align(Align::Start);
+            return;
+        }
+
+        let playlists = self.playlists.clone();
+        let mut open = None;
+        let mut play = None;
+        ui.list(playlists.len())
+            .row_height(46)
+            .fill()
+            .show(|ui, row| {
+                let playlist = &playlists[row];
+                let (start, response) = ui
+                    .row()
+                    .fill()
+                    .px(10)
+                    .gap(10)
+                    .items_center()
+                    .rounded(6)
+                    .hover(|style| style.bg(theme.background.mix(theme.foreground, 0.05)))
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::List)
+                            .size(18)
+                            .text_color(theme.muted_foreground);
+                        ui.column().w_fill().gap(1).children(|ui| {
+                            ui.text(&playlist.name).w_fill().truncate().font_medium();
+                            ui.text(count_label(playlist.track_count)).text_sm().muted();
+                        });
+                        ui.button("Play")
+                            .icon(IconName::Play)
+                            .small()
+                            .ghost()
+                            .icon_only()
+                            .tooltip("Play this playlist")
+                            .clicked()
+                    });
+                if start {
+                    play = Some(playlist.id);
+                } else if response.clicked() || response.double_clicked() {
+                    open = Some((playlist.id, playlist.name.clone()));
+                }
+            });
+
+        if let Some(id) = play {
+            match self.index.playlist_tracks(id) {
+                Ok(tracks) if !tracks.is_empty() => {
+                    self.queue.reset(tracks, 0);
+                    self.start_current();
+                }
+                Ok(_) => self.report("This playlist has no tracks yet."),
+                Err(error) => self.report(error.to_string()),
+            }
+        }
+        if let Some((id, name)) = open {
+            self.open_group(Group::Playlist { id, name });
+        }
+    }
+
+    /// Draws the active track list and applies clicks after the rows are declared.
+    pub(crate) fn track_list(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        if self.visible.is_empty() {
+            let no_music = self.songs.is_empty();
+            let favourites = self.view == View::Favourites && self.drill.is_none();
+            ui.column()
+                .fill()
+                .items_center()
+                .justify_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.icon(if favourites {
+                        IconName::Heart
+                    } else {
+                        IconName::Music
+                    })
+                    .size(44)
+                    .text_color(theme.muted_foreground);
+                    ui.heading(if no_music {
+                        "No music yet"
+                    } else if self.search.trim().is_empty() && favourites {
+                        "No favourites yet"
+                    } else if self.search.trim().is_empty() {
+                        "Nothing here"
+                    } else {
+                        "No matches"
+                    });
+                    if no_music {
+                        ui.text("Add a folder to start building your library.")
+                            .muted();
+                        if ui
+                            .button("Add folder")
+                            .icon(IconName::Plus)
+                            .primary()
+                            .clicked()
+                        {
+                            ui.show_file_dialog(
+                                "add-folder",
+                                FileDialog::open_folder().title("Add a music folder"),
+                            );
+                        }
+                    } else if favourites && self.search.trim().is_empty() {
+                        ui.text("Press the heart on a song to keep it here.")
+                            .muted();
+                    }
+                });
+            return;
+        }
+
+        self.playlist_bar(ui);
+
+        let target = self.playlist_target();
+        let target_name = target.and_then(|id| {
+            self.playlists
+                .iter()
+                .find(|playlist| playlist.id == id)
+                .map(|playlist| playlist.name.clone())
+        });
+        let remove_from = match &self.drill {
+            Some(Group::Playlist { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let current_id = self.now_playing.as_ref().map(|track| track.id);
+        let favourite_ids = &self.favourite_ids;
+        let selected = self.selected;
+        let base = self.base_tracks();
+        let visible = &self.visible;
+        let mut hit: Option<(usize, bool)> = None;
+        let mut favourite: Option<(TrackId, String)> = None;
+        let mut add: Option<(TrackId, String)> = None;
+        let mut remove: Option<(TrackId, String)> = None;
+        ui.list(visible.len())
+            .row_height(44)
+            .fill()
+            .show(|ui, row| {
+                let base_index = visible[row];
+                let track = &base[base_index];
+                let is_current = current_id == Some(track.id);
+                let is_favourite = favourite_ids.contains(&track.id.0);
+                let is_selected = selected == Some(base_index);
+                let background = if is_current {
+                    theme.background.mix(theme.accent, 0.16)
+                } else if is_selected {
+                    theme.background.mix(theme.accent, 0.09)
+                } else {
+                    theme.background
+                };
+                let ((play, favourite_clicked, add_clicked, remove_clicked), response) = ui
+                    .row()
+                    .fill()
+                    .px(10)
+                    .gap(10)
+                    .items_center()
+                    .rounded(6)
+                    .bg(background)
+                    .hover(|style| style.bg(theme.background.mix(theme.foreground, 0.05)))
+                    .children_with_response(|ui| {
+                        ui.icon(if is_current {
+                            IconName::Volume
+                        } else {
+                            IconName::Music
+                        })
+                        .size(18)
+                        .text_color(if is_current {
+                            theme.accent
+                        } else {
+                            theme.muted_foreground
+                        });
+                        ui.column().w_fill().gap(1).children(|ui| {
+                            ui.text(&track.title)
+                                .w_fill()
+                                .truncate()
+                                .font_medium()
+                                .text_color(if is_current {
+                                    theme.accent
+                                } else {
+                                    theme.foreground
+                                });
+                            ui.text(format_args!("{} · {}", track.artist, track.album))
+                                .text_sm()
+                                .muted()
+                                .w_fill()
+                                .truncate();
+                        });
+                        ui.text(format_duration(track.duration_ms))
+                            .text_sm()
+                            .muted()
+                            .w(56)
+                            .text_align(Align::End);
+                        let heart = ui
+                            .button(if is_favourite {
+                                "Remove from favourites"
+                            } else {
+                                "Add to favourites"
+                            })
+                            .icon(IconName::Heart)
+                            .small()
+                            .icon_only()
+                            .tooltip(if is_favourite {
+                                "Remove from favourites"
+                            } else {
+                                "Add to favourites"
+                            });
+                        let heart = if is_favourite {
+                            heart.primary()
+                        } else {
+                            heart.ghost()
+                        };
+                        let favourite_clicked = heart.clicked();
+                        let play_clicked = ui
+                            .button("Play")
+                            .icon(IconName::Play)
+                            .small()
+                            .ghost()
+                            .icon_only()
+                            .tooltip("Play from here")
+                            .clicked();
+                        let add_clicked = ui
+                            .button("Add to playlist")
+                            .icon(IconName::Plus)
+                            .small()
+                            .ghost()
+                            .icon_only()
+                            .tooltip("Add to the selected playlist")
+                            .disabled(target.is_none())
+                            .clicked();
+                        let remove_clicked = if remove_from.is_some() {
+                            ui.button("Remove from playlist")
+                                .icon(IconName::Trash)
+                                .small()
+                                .ghost()
+                                .icon_only()
+                                .tooltip("Remove from this playlist")
+                                .clicked()
+                        } else {
+                            false
+                        };
+                        (play_clicked, favourite_clicked, add_clicked, remove_clicked)
+                    });
+                if favourite_clicked {
+                    favourite = Some((track.id, track.title.clone()));
+                }
+                if add_clicked {
+                    add = Some((track.id, track.title.clone()));
+                }
+                if remove_clicked {
+                    remove = Some((track.id, track.title.clone()));
+                }
+                if play || response.double_clicked() {
+                    hit = Some((base_index, true));
+                } else if response.clicked() {
+                    hit = Some((base_index, false));
+                }
+            });
+
+        if let Some((track, title)) = favourite {
+            self.toggle_favourite(track, &title);
+        }
+        if let Some((track, title)) = add {
+            match (target, target_name.as_deref()) {
+                (Some(LIKED_SONGS_ID), _) => {
+                    self.library.set_favourite(track, true);
+                    self.favourite_ids.insert(track.0);
+                    self.notify(format!("Added “{title}” to Liked Songs"));
+                }
+                (Some(playlist), Some(name)) => {
+                    self.library.add_to_playlist(playlist, track);
+                    self.notify(format!("Added “{title}” to “{name}”"));
+                }
+                _ => self.report("Choose a playlist first."),
+            }
+        }
+        if let Some((track, title)) = remove
+            && let Some(playlist) = remove_from
+        {
+            if playlist == LIKED_SONGS_ID {
+                self.library.set_favourite(track, false);
+                self.favourite_ids.remove(&track.0);
+            } else {
+                self.library.remove_from_playlist(playlist, track);
+            }
+            self.notify(format!("Removed “{title}” from the playlist"));
+        }
+
+        if let Some((base_index, play)) = hit {
+            if play {
+                self.play_base_index(base_index);
+            } else {
+                self.selected = Some(base_index);
+            }
+        }
+    }
+}

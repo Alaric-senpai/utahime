@@ -4,6 +4,7 @@
 
 mod app;
 mod covers;
+mod design;
 mod lyrics;
 mod media;
 

@@ -43,4 +43,5 @@ libloading = "=0.9.1"
 cpui = { version = "=0.1.4", features = ["jpeg"] }
 cpui-icons = "=0.1.4"
 cpui-notify = "=0.1.4"
+cpui-router = "=0.1.0"
 souvlaki = { version = "=0.9.3", default-features = false, features = ["use_zbus"] }

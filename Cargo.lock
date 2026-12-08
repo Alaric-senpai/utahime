@@ -710,6 +710,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpui-router"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d4e0fd04d7a86c1f9642e0661bdc8af214930fe7185995d4f41df380439d7bd"
+dependencies = [
+ "cpui",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2996,6 +3005,7 @@ dependencies = [
  "cpui",
  "cpui-icons",
  "cpui-notify",
+ "cpui-router",
  "image",
  "souvlaki",
  "tempfile",
