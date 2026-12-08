@@ -832,4 +832,113 @@ mod tests {
         let found = library.track(track.id).expect("lookup").expect("found");
         assert_eq!(found, track);
     }
+
+    #[test]
+    fn settings_round_trip_and_replace() {
+        let mut library = Library::open_in_memory().expect("open");
+        assert!(library.setting("theme").expect("missing").is_none());
+        library
+            .set_setting("theme", "night")
+            .expect("store setting");
+        assert_eq!(library.setting("theme").expect("read").as_deref(), Some("night"));
+        library
+            .set_setting("theme", "day")
+            .expect("replace setting");
+        assert_eq!(library.setting("theme").expect("read").as_deref(), Some("day"));
+    }
+
+    #[test]
+    fn last_played_position_round_trips_and_can_be_cleared() {
+        let mut library = Library::open_in_memory().expect("open");
+        assert!(library.last_played().expect("missing").is_none());
+        library
+            .set_last_played("/music/song.flac", 42_000)
+            .expect("store");
+        let saved = library.last_played().expect("read").expect("present");
+        assert_eq!(saved.path, Path::new("/music/song.flac"));
+        assert_eq!(saved.position_ms, 42_000);
+        library.clear_last_played().expect("clear");
+        assert!(library.last_played().expect("after clear").is_none());
+    }
+
+    #[test]
+    fn liked_songs_is_a_read_only_playlist_backed_by_favourites() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_song(dir.path(), "Alpha.mp3", b"one");
+        write_song(dir.path(), "Beta.flac", b"two");
+        let mut library = Library::open_in_memory().expect("open");
+        library.scan_folder(dir.path()).expect("scan");
+        let tracks = library.all_tracks().expect("tracks");
+        let alpha = tracks
+            .iter()
+            .find(|track| track.title == "Alpha")
+            .expect("alpha");
+        let beta = tracks
+            .iter()
+            .find(|track| track.title == "Beta")
+            .expect("beta");
+
+        let playlists = library.playlists().expect("playlists");
+        assert_eq!(playlists[0].id, LIKED_SONGS_ID);
+        assert_eq!(playlists[0].name, LIKED_SONGS_NAME);
+        assert_eq!(playlists[0].track_count, 0);
+
+        library.set_favourite(alpha.id, true).expect("like alpha");
+        library.set_favourite(beta.id, true).expect("like beta");
+        let playlists = library.playlists().expect("playlists");
+        assert_eq!(playlists[0].track_count, 2);
+        assert_eq!(
+            library
+                .playlist_tracks(LIKED_SONGS_ID)
+                .expect("liked tracks")
+                .len(),
+            2
+        );
+        assert!(!library.remove_playlist(LIKED_SONGS_ID).expect("protected"));
+        library
+            .remove_from_playlist(LIKED_SONGS_ID, alpha.id)
+            .expect("remove from liked");
+        assert!(
+            !library
+                .favourite_ids()
+                .expect("ids")
+                .contains(&alpha.id.0),
+            "removing from Liked Songs unlikes the track"
+        );
+    }
+
+    #[test]
+    fn latest_playlist_track_is_the_most_recently_added() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_song(dir.path(), "Alpha.mp3", b"one");
+        write_song(dir.path(), "Beta.flac", b"two");
+        let mut library = Library::open_in_memory().expect("open");
+        library.scan_folder(dir.path()).expect("scan");
+        let tracks = library.all_tracks().expect("tracks");
+        let alpha = tracks
+            .iter()
+            .find(|track| track.title == "Alpha")
+            .expect("alpha");
+        let beta = tracks
+            .iter()
+            .find(|track| track.title == "Beta")
+            .expect("beta");
+
+        let id = library.create_playlist("Road trip").expect("create");
+        library.add_to_playlist(id, alpha.id).expect("alpha first");
+        library.add_to_playlist(id, beta.id).expect("beta last");
+        let latest = library
+            .latest_playlist_track(id)
+            .expect("latest")
+            .expect("a track");
+        assert_eq!(latest.id, beta.id);
+
+        library.set_favourite(alpha.id, true).expect("like alpha");
+        library.set_favourite(beta.id, true).expect("like beta");
+        let latest = library
+            .latest_playlist_track(LIKED_SONGS_ID)
+            .expect("latest liked")
+            .expect("a track");
+        assert_eq!(latest.id, beta.id, "favourites use the like order");
+    }
 }
