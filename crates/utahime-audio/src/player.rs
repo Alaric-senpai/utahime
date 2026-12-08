@@ -9,7 +9,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::AudioError;
-use crate::decode::AudioSource;
+use crate::decode::{AudioSource, SourceFormat};
+use crate::dsp::{DspChain, DspSettings};
 use crate::output::{NullOutput, Output, system_output};
 
 /// Opens an output for a sample rate and channel count.
@@ -28,7 +29,7 @@ pub enum PlayerState {
 }
 
 /// Work sent to the playback thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PlayerCommand {
     /// Load and start a file.
     Play(PathBuf),
@@ -44,6 +45,8 @@ pub enum PlayerCommand {
     Seek(u64),
     /// Set the volume in `0.0..=1.0`.
     SetVolume(u16),
+    /// Replace the equalizer, tone, stereo, and speed settings.
+    SetDsp(DspSettings),
     /// End the playback thread.
     Shutdown,
 }
@@ -146,6 +149,11 @@ impl Player {
         let _ = self.commands.send(PlayerCommand::SetVolume(encoded));
     }
 
+    /// Replaces the tone, stereo, and speed settings.
+    pub fn set_dsp(&self, settings: DspSettings) {
+        let _ = self.commands.send(PlayerCommand::SetDsp(settings));
+    }
+
     /// Takes the next event without blocking.
     #[must_use]
     pub fn try_recv(&self) -> Option<PlayerEvent> {
@@ -181,6 +189,8 @@ struct Engine {
     output: Option<Box<dyn Output>>,
     state: PlayerState,
     volume: f32,
+    dsp: Option<DspChain>,
+    dsp_settings: DspSettings,
     position_frames: u64,
     duration_ms: u64,
     current_path: Option<PathBuf>,
@@ -196,6 +206,8 @@ impl Engine {
             output: None,
             state: PlayerState::Stopped,
             volume: 1.0,
+            dsp: None,
+            dsp_settings: DspSettings::default(),
             position_frames: 0,
             duration_ms: 0,
             current_path: None,
@@ -250,6 +262,12 @@ impl Engine {
                 self.volume = f32::from(encoded) / 1_000.0;
                 self.emit(PlayerEvent::VolumeChanged(encoded));
             }
+            PlayerCommand::SetDsp(settings) => {
+                self.dsp_settings = settings.clamped();
+                if let Some(dsp) = self.dsp.as_mut() {
+                    dsp.update(self.dsp_settings);
+                }
+            }
             PlayerCommand::Shutdown => {
                 self.stop();
                 return false;
@@ -279,6 +297,9 @@ impl Engine {
         self.last_position_ms = 0;
         self.current_path = Some(path.clone());
         self.open_output(format);
+        if let Some(dsp) = self.dsp.as_mut() {
+            dsp.reset();
+        }
         self.state = PlayerState::Playing;
         self.emit(PlayerEvent::TrackStarted { path, duration_ms });
         self.emit(PlayerEvent::StateChanged(PlayerState::Playing));
@@ -352,6 +373,9 @@ impl Engine {
         if let Some(output) = self.output.as_mut() {
             let _ = output.flush();
         }
+        if let Some(dsp) = self.dsp.as_mut() {
+            dsp.reset();
+        }
         self.position_frames = target.saturating_mul(u64::from(format.sample_rate)) / 1_000;
         self.last_position_ms = target;
         self.emit(PlayerEvent::PositionChanged {
@@ -389,6 +413,9 @@ impl Engine {
         }
 
         self.open_output(format);
+        if let Some(dsp) = self.dsp.as_mut() {
+            dsp.process(&mut chunk);
+        }
         if (self.volume - 1.0).abs() > 0.000_1 {
             for sample in &mut chunk {
                 *sample *= self.volume;
@@ -435,7 +462,22 @@ impl Engine {
         }
     }
 
-    fn open_output(&mut self, format: crate::decode::SourceFormat) {
+    /// Builds or retunes the DSP chain when the decoded format changes.
+    fn ensure_dsp(&mut self, format: SourceFormat) {
+        if self
+            .dsp
+            .as_ref()
+            .is_some_and(|chain| chain.format() == format)
+        {
+            return;
+        }
+        let mut chain = DspChain::new(format);
+        chain.update(self.dsp_settings);
+        self.dsp = Some(chain);
+    }
+
+    fn open_output(&mut self, format: SourceFormat) {
+        self.ensure_dsp(format);
         if let Some(output) = self.output.as_ref()
             && output.sample_rate() == format.sample_rate
             && output.channels() == format.channels
@@ -478,7 +520,50 @@ mod tests {
     use crate::output::tests::FakeOutput;
     use std::io::Write;
     use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
+
+    /// A sink that counts frames through a handle the test keeps.
+    struct CountingSink {
+        rate: u32,
+        channels: u16,
+        frames: Arc<AtomicU64>,
+    }
+
+    impl Output for CountingSink {
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+
+        fn channels(&self) -> u16 {
+            self.channels
+        }
+
+        fn write(&mut self, samples: &[f32]) -> Result<(), AudioError> {
+            let frames = samples.len() / usize::from(self.channels.max(1));
+            self.frames.fetch_add(frames as u64, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn pause(&mut self) -> Result<(), AudioError> {
+            Ok(())
+        }
+
+        fn resume(&mut self) -> Result<(), AudioError> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), AudioError> {
+            Ok(())
+        }
+
+        fn queued_ms(&self) -> u64 {
+            0
+        }
+
+        fn close(&mut self) {}
+    }
 
     /// Writes an original silent 16-bit mono PCM WAV for tests.
     fn write_wav(path: &Path, milliseconds: u32) {
@@ -564,6 +649,39 @@ mod tests {
             }
         }
         assert_eq!(reported, Some(1_000));
+    }
+
+    #[test]
+    fn a_faster_speed_writes_fewer_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tone.wav");
+        write_wav(&path, 200);
+        let frames = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&frames);
+        let player = Player::spawn_with(Box::new(move |rate, channels| {
+            Ok(Box::new(CountingSink {
+                rate,
+                channels,
+                frames: Arc::clone(&counter),
+            }) as Box<dyn Output>)
+        }));
+        player.set_dsp(DspSettings {
+            speed: 2.0,
+            ..DspSettings::default()
+        });
+        player.play(&path);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(event) = player.recv_timeout(Duration::from_millis(50))
+                && matches!(event, PlayerEvent::TrackEnded { .. })
+            {
+                break;
+            }
+        }
+        let written = frames.load(Ordering::SeqCst);
+        // 1 600 decoded frames at double speed should reach the sink as about 800.
+        assert!((600..=1_000).contains(&written), "wrote {written} frames");
     }
 
     #[test]
