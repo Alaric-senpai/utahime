@@ -87,12 +87,36 @@ impl Utahime {
     pub(crate) fn immersive_now_playing(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         let s = surfaces(self.appearance != Appearance::Light);
-        let tint = {
-            let base = Color::hex(s.background.to_hex());
-            base.mix(Color::hex(self.palette.dominant.to_hex()), 0.12)
-        };
+        let tint =
+            Color::hex(s.background.to_hex()).mix(Color::hex(self.palette.dominant.to_hex()), 0.12);
         let accent = Color::hex(tone_accent(self.palette.accent, s == DARK).to_hex());
         let highlight = Color::hex(highlight_accent(self.palette.accent, s == DARK).to_hex());
+        let (window_width, _) = ui.window_size();
+        // The details card takes 5 of 12 columns, minus the page padding and card padding.
+        let cover =
+            ((window_width - 3.0 * gap::XL) * 5.0 / 12.0 - 2.0 * gap::LG).clamp(140.0, 380.0);
+        let cover_path = self.now_playing.as_ref().map(|track| track.path.clone());
+        if let Some(path) = cover_path.as_ref() {
+            self.covers.request(path);
+        }
+        let cover_bitmap = cover_path
+            .as_ref()
+            .and_then(|path| self.covers.get(path))
+            .cloned();
+        let title = self.now_playing.as_ref().map(|track| track.title.clone());
+        let artist = self.now_playing.as_ref().map(|track| track.artist.clone());
+        let album = self.now_playing.as_ref().map(|track| track.album.clone());
+        let extension = cover_path
+            .as_ref()
+            .and_then(|path| path.extension())
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let is_favourite = self
+            .now_playing
+            .as_ref()
+            .is_some_and(|track| self.favourite_ids.contains(&track.id.0));
+        let mut favourite = false;
 
         ui.column()
             .fill()
@@ -134,38 +158,82 @@ impl Utahime {
                         .bg(theme.surface)
                         .rounded(radius::MD)
                         .children(|ui| {
-                            let cover = self
-                                .now_playing
-                                .as_ref()
-                                .and_then(|track| self.covers.get(&track.path));
-                            if let Some(bitmap) = cover {
-                                ui.image(bitmap).w(280).h(280);
+                            if let Some(bitmap) = cover_bitmap.as_ref() {
+                                ui.image(bitmap).size(cover, cover);
                             } else {
                                 ui.column()
-                                    .w(280)
-                                    .h(280)
+                                    .size(cover, cover)
                                     .bg(theme.muted)
                                     .rounded(radius::MD)
+                                    .items_center()
+                                    .justify_center()
                                     .children(|ui| {
-                                        ui.icon(IconName::Music).size(48);
+                                        ui.icon(IconName::Music)
+                                            .size(48)
+                                            .text_color(theme.muted_foreground);
                                     });
                             }
-                            if let Some(track) = self.now_playing.as_ref() {
-                                ui.text(&track.title).font_bold().w_fill().truncate();
-                                ui.text(format!("{} · {}", track.artist, track.album))
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .gap(gap::SM)
+                                .children(|ui| {
+                                    if !extension.is_empty() {
+                                        ui.text(extension).text_sm().text_color(highlight);
+                                    }
+                                    if let Some(title) = title.as_ref() {
+                                        ui.text(title).font_bold().w_fill().truncate();
+                                    } else {
+                                        ui.text("No track loaded").muted();
+                                    }
+                                    let heart = ui
+                                        .button("Favourite")
+                                        .icon(IconName::Heart)
+                                        .small()
+                                        .icon_only()
+                                        .tooltip(if is_favourite {
+                                            "Remove from Liked Songs"
+                                        } else {
+                                            "Add to Liked Songs"
+                                        });
+                                    let heart = if is_favourite {
+                                        heart.primary()
+                                    } else {
+                                        heart.ghost()
+                                    };
+                                    if heart.clicked() {
+                                        favourite = true;
+                                    }
+                                });
+                            if let (Some(artist), Some(album)) = (artist.as_ref(), album.as_ref()) {
+                                ui.text(format!("{artist} · {album}"))
                                     .text_sm()
                                     .muted()
                                     .w_fill()
                                     .truncate();
-                            } else {
-                                ui.text("No track loaded").muted();
                             }
                             self.progress_row(ui, accent);
                             self.transport_buttons(ui, accent);
+                            ui.row()
+                                .w_fill()
+                                .gap(gap::MD)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.icon(IconName::Volume)
+                                        .size(16)
+                                        .text_color(theme.muted_foreground);
+                                    if ui.slider(&mut self.volume, 0.0..=1.0).w_fill().changed() {
+                                        self.player.set_volume(self.volume);
+                                    }
+                                    ui.text(format!("{:.2}×", self.dsp.speed)).text_sm().muted();
+                                });
                         });
                     self.lyrics_panel(ui);
                 });
             });
+        if favourite && let Some(track) = self.now_playing.clone() {
+            self.toggle_favourite(track.id, &track.title);
+        }
     }
 
     /// The dedicated lyrics screen, including the empty and unsynced states.
