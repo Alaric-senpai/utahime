@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use cpui::{Align, App, AppControl, Color, FileDialog, IconName, Options, Theme, Ui, Waker};
 use cpui_notify::{Notification, Notifications};
-use utahime_audio::{Player, PlayerEvent, PlayerState};
+use utahime_audio::{
+    BANDS, DspSettings, EqualizerPreset, MAX_GAIN_DB, MAX_SPEED, MIN_SPEED, Player, PlayerEvent,
+    PlayerState,
+};
 use utahime_core::{Queue, Repeat, Track, TrackId, UNKNOWN_ALBUM, format_duration};
 use utahime_library::theme::{Palette, theme_colors};
 use utahime_library::{Library, LibraryEvent, LibraryHandle, Playlist, Wake};
@@ -49,6 +52,21 @@ enum Group {
 
 /// The height of one lyric row, used to compute the scroll target.
 const LYRIC_ROW_HEIGHT: f32 = 30.0;
+
+/// Short labels for the equalizer bands, in the same order as `utahime_audio::BAND_FREQUENCIES`.
+const BAND_LABELS: [&str; BANDS] = [
+    "32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+];
+
+/// The sleep timer choices, in minutes; `None` turns it off.
+const SLEEP_OPTIONS: [(Option<u16>, &str); 6] = [
+    (None, "Off"),
+    (Some(15), "15 minutes"),
+    (Some(30), "30 minutes"),
+    (Some(45), "45 minutes"),
+    (Some(60), "60 minutes"),
+    (Some(90), "90 minutes"),
+];
 
 /// An in-flight eased scroll of the lyrics list.
 #[derive(Debug, Clone, Copy)]
@@ -114,6 +132,16 @@ pub struct Utahime {
     seek_ms: f64,
     volume: f32,
     last_seek: Instant,
+    /// The tone, stereo, and speed settings sent to the player.
+    dsp: DspSettings,
+    /// The preset the curve came from, or `None` once a band was moved by hand.
+    equalizer_preset: Option<EqualizerPreset>,
+    /// The preset choices shown in the sound sheet.
+    preset_options: Vec<(Option<EqualizerPreset>, &'static str)>,
+    /// When the sleep timer pauses playback, if it is set.
+    sleep_deadline: Option<Instant>,
+    /// The sleep timer choice shown in the sound sheet.
+    sleep_minutes: Option<u16>,
 
     lyrics: LyricsLoader,
     show_lyrics: bool,
@@ -181,6 +209,11 @@ impl Utahime {
             seek_ms: 0.0,
             volume: 1.0,
             last_seek: Instant::now() - Duration::from_secs(1),
+            dsp: DspSettings::default(),
+            equalizer_preset: Some(EqualizerPreset::Flat),
+            preset_options: preset_options(),
+            sleep_deadline: None,
+            sleep_minutes: None,
             lyrics: LyricsLoader::new(),
             show_lyrics: false,
             lyric_line: None,
@@ -324,7 +357,13 @@ impl Utahime {
         self.last_seek = Instant::now() - Duration::from_secs(1);
         self.state = PlayerState::Playing;
         self.player.set_volume(self.volume);
+        self.player.set_dsp(self.dsp);
         self.player.play(track.path);
+    }
+
+    /// Sends the current sound settings to the playback thread.
+    fn apply_dsp(&mut self) {
+        self.player.set_dsp(self.dsp);
     }
 
     /// Uses the cached palette for `album`, or the fallback until its cover is read.
@@ -642,6 +681,22 @@ impl Utahime {
         }
     }
 
+    /// Pauses playback when the sleep timer runs out.
+    fn service_sleep_timer(&mut self) {
+        let Some(deadline) = self.sleep_deadline else {
+            return;
+        };
+        if Instant::now() < deadline {
+            return;
+        }
+        self.sleep_deadline = None;
+        self.sleep_minutes = None;
+        if self.state == PlayerState::Playing {
+            self.pause();
+            self.notify("Sleep timer paused playback");
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         ui.column()
@@ -731,6 +786,17 @@ impl Utahime {
                         .text_sm()
                         .text_color(theme.accent)
                         .truncate();
+                }
+                if ui
+                    .button("Sound")
+                    .icon(IconName::Settings)
+                    .small()
+                    .ghost()
+                    .icon_only()
+                    .tooltip("Equalizer, tone, speed, and sleep timer")
+                    .clicked()
+                {
+                    ui.open_dialog("sound");
                 }
                 let lyrics = ui
                     .button("Lyrics")
@@ -1572,6 +1638,126 @@ impl Utahime {
         }
     }
 
+    /// The equalizer, tone, speed, and sleep timer sheet.
+    fn sound_sheet(&mut self, ui: &mut Ui<'_>) {
+        ui.sheet("sound").title("Sound").size(420).children(|ui| {
+            ui.scroll().fill().children(|ui| {
+                ui.text("Equalizer").font_medium();
+                let mut preset = self.equalizer_preset;
+                if ui
+                    .select(&mut preset, &self.preset_options)
+                    .w_fill()
+                    .changed()
+                {
+                    self.equalizer_preset = preset;
+                    if let Some(preset) = preset {
+                        self.dsp.equalizer = preset.gains();
+                    }
+                    self.apply_dsp();
+                }
+
+                let mut equalizer_changed = false;
+                for (index, label) in BAND_LABELS.iter().enumerate() {
+                    ui.row().w_fill().items_center().gap(10).children(|ui| {
+                        ui.text(*label).text_sm().muted().w(36);
+                        if ui
+                            .slider(&mut self.dsp.equalizer[index], -MAX_GAIN_DB..=MAX_GAIN_DB)
+                            .changed()
+                        {
+                            equalizer_changed = true;
+                        }
+                        ui.text(format!("{:+.0} dB", self.dsp.equalizer[index]))
+                            .text_sm()
+                            .w(52)
+                            .text_align(Align::End);
+                    });
+                }
+                if equalizer_changed {
+                    self.equalizer_preset = None;
+                    self.apply_dsp();
+                }
+
+                ui.separator();
+                ui.text("Tone and space").font_medium();
+                let mut tone_changed = false;
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    ui.text("Bass boost").text_sm().muted().w(90);
+                    if ui.slider(&mut self.dsp.bass_boost, 0.0..=1.0).changed() {
+                        tone_changed = true;
+                    }
+                    ui.text(format!("{:.0}%", self.dsp.bass_boost * 100.0))
+                        .text_sm()
+                        .w(44)
+                        .text_align(Align::End);
+                });
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    ui.text("Reverb").text_sm().muted().w(90);
+                    if ui.slider(&mut self.dsp.reverb, 0.0..=1.0).changed() {
+                        tone_changed = true;
+                    }
+                    ui.text(format!("{:.0}%", self.dsp.reverb * 100.0))
+                        .text_sm()
+                        .w(44)
+                        .text_align(Align::End);
+                });
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    ui.text("Sound field").text_sm().muted().w(90);
+                    if ui.slider(&mut self.dsp.sound_field, 0.0..=2.0).changed() {
+                        tone_changed = true;
+                    }
+                    ui.text(format!("{:.2}", self.dsp.sound_field))
+                        .text_sm()
+                        .w(44)
+                        .text_align(Align::End);
+                });
+                if tone_changed {
+                    self.apply_dsp();
+                }
+
+                ui.separator();
+                ui.text("Playback speed").font_medium();
+                let mut speed_changed = false;
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    ui.text("Speed").text_sm().muted().w(90);
+                    if ui
+                        .slider(&mut self.dsp.speed, MIN_SPEED..=MAX_SPEED)
+                        .step(0.05)
+                        .changed()
+                    {
+                        speed_changed = true;
+                    }
+                    ui.text(format!("{:.2}×", self.dsp.speed))
+                        .text_sm()
+                        .w(44)
+                        .text_align(Align::End);
+                });
+                if speed_changed {
+                    self.apply_dsp();
+                }
+                ui.text("Speed shifts pitch, like a record player.")
+                    .text_sm()
+                    .muted();
+
+                ui.separator();
+                ui.text("Sleep timer").font_medium();
+                let mut sleep = self.sleep_minutes;
+                if ui.select(&mut sleep, &SLEEP_OPTIONS).w_fill().changed() {
+                    self.sleep_minutes = sleep;
+                    self.sleep_deadline = sleep.map(|minutes| {
+                        Instant::now() + Duration::from_secs(u64::from(minutes) * 60)
+                    });
+                }
+                if let Some(deadline) = self.sleep_deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let minutes = remaining.as_secs().div_ceil(60);
+                    ui.text(format!("Pauses playback in about {minutes} min"))
+                        .text_sm()
+                        .muted();
+                }
+            });
+        });
+    }
+
     fn transport(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         ui.row()
@@ -1736,6 +1922,7 @@ impl App for Utahime {
         self.apply_theme(ui);
         self.service_notifications(ui);
         self.service_media(ui);
+        self.service_sleep_timer();
 
         if self.state == PlayerState::Playing {
             ui.request_repaint_after(Duration::from_millis(50));
@@ -1755,11 +1942,19 @@ impl App for Utahime {
             ui.separator();
             self.transport(ui);
         });
+        self.sound_sheet(ui);
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.wake.set(app.waker());
     }
+}
+
+/// The equalizer presets offered in the sound sheet, with a hand-tuned option.
+fn preset_options() -> Vec<(Option<EqualizerPreset>, &'static str)> {
+    let mut options = vec![(None, "Custom")];
+    options.extend(EqualizerPreset::ALL.map(|preset| (Some(preset), preset.name())));
+    options
 }
 
 /// How strongly one lyric line is emphasised: 1 on the active line, fading with distance.
@@ -1918,6 +2113,16 @@ mod tests {
         assert_eq!(notification.title, "Song");
         assert_eq!(notification.body.as_deref(), Some("Artist — Album"));
         assert!(notification.silent);
+    }
+
+    #[test]
+    fn the_sound_sheet_offers_every_preset_and_a_custom_choice() {
+        let options = preset_options();
+        assert_eq!(options.len(), EqualizerPreset::ALL.len() + 1);
+        assert_eq!(options[0], (None, "Custom"));
+        assert_eq!(options[1].0, Some(EqualizerPreset::Normal));
+        assert!(options.contains(&(Some(EqualizerPreset::Jazz), "Jazz")));
+        assert_eq!(BAND_LABELS.len(), BANDS);
     }
 
     #[test]
