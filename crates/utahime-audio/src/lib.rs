@@ -6,10 +6,15 @@
 #[cfg(target_os = "linux")]
 mod alsa;
 mod decode;
+mod dsp;
 mod output;
 mod player;
 
 pub use decode::{AudioSource, SourceFormat};
+pub use dsp::{
+    BAND_FREQUENCIES, BANDS, DspChain, DspSettings, EqualizerPreset, MAX_GAIN_DB, MAX_SPEED,
+    MIN_SPEED,
+};
 pub use output::{NullOutput, Output, system_output};
 pub use player::{OutputFactory, Player, PlayerCommand, PlayerEvent, PlayerState};
 
