@@ -283,62 +283,141 @@ impl Utahime {
     /// The settings page: appearance, dynamic accent, audio, and library tools.
     pub(crate) fn immersive_settings(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        let mut rescan = false;
         ui.column().fill().p(gap::XL).gap(gap::LG).children(|ui| {
-            page_heading(ui, "Settings", "Local-only desktop engine");
-            ui.column()
-                .fill()
-                .p(gap::LG)
-                .gap(gap::MD)
-                .bg(theme.surface)
-                .rounded(radius::MD)
-                .children(|ui| {
-                    ui.text("Appearance & Theme").font_medium();
-                    let appearances = [
-                        (Appearance::System, "System"),
-                        (Appearance::Dark, "Dark"),
-                        (Appearance::Light, "Light"),
-                    ];
-                    if ui.select(&mut self.appearance, &appearances).changed() {
-                        self.persist_appearance();
-                    }
-                    if ui
-                        .switch(&mut self.dynamic_accent, "Cover-art dynamic accent")
-                        .changed()
-                    {
-                        self.library.set_setting(
-                            "dynamic_accent",
-                            if self.dynamic_accent { "on" } else { "off" },
-                        );
-                        self.applied_theme = None;
-                    }
-                    ui.row().w_fill().items_center().children(|ui| {
-                        ui.text("Custom accent").w(120);
-                        if ui
-                            .text_input(&mut self.custom_accent)
-                            .placeholder("#FF7A38")
-                            .w(140)
-                            .changed()
-                        {
-                            self.library
-                                .set_setting("custom_accent", self.custom_accent.clone());
-                            self.applied_theme = None;
-                        }
+            ui.row().w_fill().items_center().children(|ui| {
+                page_heading(ui, "Settings", "Local-only desktop engine");
+                ui.spacer();
+                if ui
+                    .button("Rescan library")
+                    .icon(IconName::Refresh)
+                    .clicked()
+                {
+                    rescan = true;
+                }
+            });
+            ui.row().w_fill().gap(gap::MD).children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .p(gap::LG)
+                    .gap(gap::MD)
+                    .bg(theme.surface)
+                    .rounded(radius::MD)
+                    .children(|ui| {
+                        ui.text("Appearance & Theme").font_medium();
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("Interface surface");
+                                ui.text("CPU-rendered flat surfaces, zero blur")
+                                    .text_sm()
+                                    .muted();
+                            });
+                            ui.spacer();
+                            let mut dark = match self.appearance {
+                                Appearance::Light => false,
+                                Appearance::Dark => true,
+                                _ => ui.theme().is_dark(),
+                            };
+                            let mut choice = if dark { 1 } else { 0 };
+                            if ui
+                                .select(&mut choice, &[(0, "Light"), (1, "Dark")])
+                                .changed()
+                            {
+                                dark = choice == 1;
+                                self.appearance = if dark {
+                                    Appearance::Dark
+                                } else {
+                                    Appearance::Light
+                                };
+                                self.persist_appearance();
+                            }
+                        });
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("Cover-art dynamic accent");
+                                ui.text("Extract tint & highlight from the current track")
+                                    .text_sm()
+                                    .muted();
+                            });
+                            ui.spacer();
+                            if ui
+                                .switch(&mut self.dynamic_accent, "Dynamic accent")
+                                .changed()
+                            {
+                                self.library.set_setting(
+                                    "dynamic_accent",
+                                    if self.dynamic_accent { "on" } else { "off" },
+                                );
+                                self.applied_theme = None;
+                            }
+                        });
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("Custom accent");
+                                ui.text("Overrides the cover color, e.g. #FF7A38")
+                                    .text_sm()
+                                    .muted();
+                            });
+                            ui.spacer();
+                            if ui
+                                .text_input(&mut self.custom_accent)
+                                .placeholder("#FF7A38")
+                                .w(120)
+                                .changed()
+                            {
+                                self.library
+                                    .set_setting("custom_accent", self.custom_accent.clone());
+                                self.applied_theme = None;
+                            }
+                        });
                     });
-                    ui.separator();
-                    ui.text("Audio & Playback").font_medium();
-                    ui.text("Gapless playback · 10-band DSP · speed 0.5x–2.0x")
-                        .muted();
-                    if ui
-                        .button("Rescan library")
-                        .icon(IconName::Refresh)
-                        .clicked()
-                    {
-                        for folder in self.folders.clone() {
-                            self.library.scan(folder);
-                        }
-                    }
-                });
+                ui.column()
+                    .w_fill()
+                    .p(gap::LG)
+                    .gap(gap::MD)
+                    .bg(theme.surface)
+                    .rounded(radius::MD)
+                    .children(|ui| {
+                        ui.text("Audio & Playback").font_medium();
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("Gapless playback");
+                                ui.text("Preloads the next local file").text_sm().muted();
+                            });
+                            ui.spacer();
+                            ui.text("On").text_sm().muted();
+                        });
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("10-band equalizer");
+                                ui.text("Parametric DSP on the playback thread")
+                                    .text_sm()
+                                    .muted();
+                            });
+                            ui.spacer();
+                            if ui.button("Open EQ").small().clicked() {
+                                use_navigate(ui).push("/equalizer");
+                            }
+                        });
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("Indexed tracks");
+                                ui.text("FLAC, ALAC, MP3, OGG, WAV and AAC")
+                                    .text_sm()
+                                    .muted();
+                            });
+                            ui.spacer();
+                            ui.text(self.songs.len().to_string()).text_sm().muted();
+                        });
+                    });
+            });
         });
+        if rescan {
+            for folder in self.folders.clone() {
+                self.library.scan(folder);
+            }
+            self.notify("Rescanning your library");
+        }
     }
 
     /// Opens (or raises) the compact floating player window.
