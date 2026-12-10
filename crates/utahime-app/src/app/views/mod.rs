@@ -5,5 +5,6 @@ mod chrome;
 mod lyrics;
 mod pages;
 pub(crate) mod router;
+mod search;
 mod sound;
 mod tools;

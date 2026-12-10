@@ -214,54 +214,56 @@ impl Utahime {
                     ui.text_input(&mut self.playlist_picker_search)
                         .placeholder("Search songs, artists, albums")
                         .w_fill();
-                    ui.scroll().fill().children(|ui| {
-                        ui.list(candidates.len())
-                            .row_height(52)
-                            .fill()
-                            .show(|ui, row| {
-                                let track = &candidates[row];
-                                self.covers.request(&track.path);
-                                let bitmap = self.covers.get(&track.path).cloned();
-                                let added = members.contains(&track.id.0);
-                                let (_, response) = ui
-                                    .row()
-                                    .fill()
-                                    .px(10)
-                                    .gap(10)
-                                    .items_center()
-                                    .rounded(6)
-                                    .children_with_response(|ui| {
-                                        if let Some(bitmap) = bitmap {
-                                            ui.image(&bitmap).size(40, 40);
-                                        } else {
-                                            ui.icon(IconName::MusicNote)
-                                                .size(20)
-                                                .text_color(theme.muted_foreground);
-                                        }
-                                        ui.column().w_fill().gap(2).children(|ui| {
-                                            ui.text(&track.title).w_fill().truncate().font_medium();
-                                            ui.text(&track.artist)
-                                                .text_sm()
-                                                .muted()
-                                                .w_fill()
-                                                .truncate();
-                                        });
-                                        let label = if added { "Remove" } else { "Add" };
-                                        let _ = ui.button(label).small().primary().clicked();
-                                    });
-                                if response.clicked() {
-                                    if id == LIKED_SONGS_ID {
-                                        self.toggle_favourite(track.id, &track.title);
-                                    } else if added {
-                                        self.library.remove_from_playlist(id, track.id);
-                                        self.notify(format!("Removed “{}”", track.title));
+                    ui.list(candidates.len())
+                        .row_height(52)
+                        .fill()
+                        .show(|ui, row| {
+                            let track = &candidates[row];
+                            self.covers.request(&track.path);
+                            let bitmap = self.covers.get(&track.path).cloned();
+                            let added = members.contains(&track.id.0);
+                            let mut toggle = false;
+                            let (_, response) = ui
+                                .row()
+                                .fill()
+                                .px(10)
+                                .gap(10)
+                                .items_center()
+                                .rounded(6)
+                                .hover(|style| style.bg(theme.muted))
+                                .children_with_response(|ui| {
+                                    if let Some(bitmap) = bitmap {
+                                        ui.image(&bitmap).size(40, 40);
                                     } else {
-                                        self.library.add_to_playlist(id, track.id);
-                                        self.notify(format!("Added “{}”", track.title));
+                                        ui.icon(IconName::MusicNote)
+                                            .size(20)
+                                            .text_color(theme.muted_foreground);
                                     }
+                                    ui.column().w_fill().gap(2).children(|ui| {
+                                        ui.text(&track.title).w_fill().truncate().font_medium();
+                                        ui.text(&track.artist)
+                                            .text_sm()
+                                            .muted()
+                                            .w_fill()
+                                            .truncate();
+                                    });
+                                    let label = if added { "Remove" } else { "Add" };
+                                    if ui.button(label).small().primary().clicked() {
+                                        toggle = true;
+                                    }
+                                });
+                            if toggle || response.clicked() {
+                                if id == LIKED_SONGS_ID {
+                                    self.toggle_favourite(track.id, &track.title);
+                                } else if added {
+                                    self.library.remove_from_playlist(id, track.id);
+                                    self.notify(format!("Removed “{}”", track.title));
+                                } else {
+                                    self.library.add_to_playlist(id, track.id);
+                                    self.notify(format!("Added “{}”", track.title));
                                 }
-                            });
-                    });
+                            }
+                        });
                 });
             });
     }

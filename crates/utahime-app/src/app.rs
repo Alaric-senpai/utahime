@@ -3,20 +3,24 @@
 //! The UI thread only reads the SQLite index and talks to background threads through channels.
 //! Scanning and cover decoding happen elsewhere; playback runs on the audio thread.
 
+// use core::todo;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use cpui::{Align, App, AppControl, Appearance, FileDialog, IconName, Options, Ui, Waker, Window};
+use cpui::{
+    Align, App, AppControl, Appearance, FileDialog, IconName, Key, Options, Shortcut, Ui, Waker,
+    Window,
+};
 use cpui_notify::{Notification, Notifications};
 use cpui_router::Router;
 use utahime_audio::{
     BANDS, DspSettings, EqualizerPreset, MAX_GAIN_DB, MAX_SPEED, MIN_SPEED, Player, PlayerEvent,
-    PlayerState,
+    PlayerState, ReplayGain,
 };
-use utahime_core::{Queue, Repeat, Track, TrackId, UNKNOWN_ALBUM, format_duration};
+use utahime_core::{Queue, Track, TrackId, UNKNOWN_ALBUM, format_duration};
 use utahime_library::theme::Palette;
 use utahime_library::{
     LIKED_SONGS_ID, LIKED_SONGS_NAME, LastPlayed, Library, LibraryEvent, LibraryHandle, Playlist,
@@ -47,6 +51,22 @@ pub(crate) enum View {
     Playlists,
     Folders,
 }
+
+/// The crossfade lengths offered in the equalizer page, in seconds.
+pub(crate) const CROSSFADE_OPTIONS: [(f32, &str); 5] = [
+    (0.0, "Off"),
+    (1.0, "1.0s"),
+    (3.0, "3.0s"),
+    (5.0, "5.0s"),
+    (8.0, "8.0s"),
+];
+
+/// The ReplayGain choices offered in the equalizer page.
+pub(crate) const REPLAY_GAIN_OPTIONS: [(ReplayGain, &str); 3] = [
+    (ReplayGain::Off, "Off"),
+    (ReplayGain::Track, "Track"),
+    (ReplayGain::Album, "Album"),
+];
 
 /// A group opened from one of the browse pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +145,10 @@ pub struct Utahime {
     songs: Vec<Track>,
     favourites: Vec<Track>,
     favourite_ids: HashSet<i64>,
+    /// Recently started tracks, newest first, for the Recently Played view.
+    recent: Vec<Track>,
+    /// How many tracks were started in the last week.
+    recent_plays: usize,
     drill_tracks: Vec<Track>,
     artists: Vec<String>,
     albums: Vec<String>,
@@ -168,7 +192,7 @@ pub struct Utahime {
     palette: Palette,
     /// The album the palette belongs to, so late cover results can be matched.
     palette_album: Option<String>,
-    applied_theme: Option<(u32, u32, u8, String, bool)>,
+    applied_theme: Option<(Window, u32, u32, u8, String, bool)>,
     /// Day, night, or follow the system.
     appearance: Appearance,
     /// Whether the current cover tints the accent.
@@ -185,9 +209,8 @@ pub struct Utahime {
     /// Set once connecting failed, so it is not retried every frame.
     media_off: bool,
 
-    scan_status: Option<String>,
-    message: Option<String>,
-    notice: Option<String>,
+    /// A message the next frame shows as a CPUI toast, with whether it succeeded.
+    pending_toast: Option<(String, bool)>,
     confirm_delete: Option<i64>,
     confirm_remove_folder: Option<PathBuf>,
     /// Fields currently shown in the tag editor.
@@ -204,6 +227,19 @@ pub struct Utahime {
     cover_image: Option<PathBuf>,
     /// Search text inside the playlist's Add songs sheet.
     playlist_picker_search: String,
+    /// Cards per row on the artists, albums, and genres pages.
+    grid_columns: usize,
+    /// Whether the equalizer bands are applied to playback.
+    eq_enabled: bool,
+    /// Length of the fade between tracks, in seconds; 0 turns it off.
+    crossfade_secs: f32,
+    /// How ReplayGain tags adjust the playback level.
+    replay_gain: ReplayGain,
+    /// Whether the main window should be maximized the next time it is drawn.
+    ///
+    /// Set on launch and when the full player is reopened from the mini player, so the layout
+    /// always gets the whole screen instead of the window's minimum size.
+    maximize_main: bool,
 }
 
 impl Utahime {
@@ -231,6 +267,34 @@ impl Utahime {
             .ok()
             .flatten()
             .unwrap_or_default();
+        let index_columns = index
+            .setting("grid_columns")
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(5)
+            .clamp(2, 8);
+        // The equalizer and tone settings survive a restart: read them back from the index.
+        let (dsp, equalizer_preset) = restore_dsp(|key| index.setting(key).ok().flatten());
+        let eq_enabled = index
+            .setting("eq_enabled")
+            .ok()
+            .flatten()
+            .map(|value| value != "off")
+            .unwrap_or(true);
+        let crossfade_secs = index
+            .setting("crossfade")
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse::<f32>().ok())
+            .unwrap_or(0.0)
+            .clamp(0.0, 12.0);
+        let replay_gain = index
+            .setting("replay_gain")
+            .ok()
+            .flatten()
+            .map(|value| replay_gain_from_key(&value))
+            .unwrap_or(ReplayGain::Off);
         let mut app = Self {
             player: Player::spawn(),
             library,
@@ -243,6 +307,8 @@ impl Utahime {
             songs: Vec::new(),
             favourites: Vec::new(),
             favourite_ids: HashSet::new(),
+            recent: Vec::new(),
+            recent_plays: 0,
             drill_tracks: Vec::new(),
             artists: Vec::new(),
             albums: Vec::new(),
@@ -263,13 +329,13 @@ impl Utahime {
             volume: 1.0,
             last_seek: Instant::now() - Duration::from_secs(1),
             last_saved: Instant::now(),
-            dsp: DspSettings::default(),
-            equalizer_preset: Some(EqualizerPreset::Flat),
+            dsp,
+            equalizer_preset,
             preset_options: preset_options(),
             sleep_deadline: None,
             sleep_minutes: None,
             lyrics: LyricsLoader::new(),
-            show_lyrics: false,
+            show_lyrics: true,
             lyric_line: None,
             lyric_scroll: None,
             palette: Palette::fallback(),
@@ -283,9 +349,7 @@ impl Utahime {
             pending_notification: None,
             media: None,
             media_off: false,
-            scan_status: None,
-            message: None,
-            notice: None,
+            pending_toast: None,
             confirm_delete: None,
             confirm_remove_folder: None,
             tag_title: String::new(),
@@ -297,7 +361,14 @@ impl Utahime {
             tag_batch: false,
             cover_image: None,
             playlist_picker_search: String::new(),
+            grid_columns: index_columns,
+            eq_enabled,
+            crossfade_secs,
+            replay_gain,
+            maximize_main: true,
         };
+        app.player.set_crossfade(app.crossfade_secs);
+        app.player.set_replay_gain(app.replay_gain);
         app.refresh();
         app.restore_last_played();
         Ok(app)
@@ -315,7 +386,7 @@ impl Utahime {
         self.queue.reset(self.songs.clone(), index);
         self.adopt_track(&track);
         self.player.set_volume(self.volume);
-        self.player.set_dsp(self.dsp);
+        self.player.set_dsp(self.effective_dsp());
         self.player.play(track.path.clone());
         self.player.seek(position_ms);
         self.position_ms = position_ms;
@@ -347,6 +418,7 @@ impl Utahime {
         }
         self.favourites = self.index.favourites().unwrap_or_default();
         self.favourite_ids = self.index.favourite_ids().unwrap_or_default();
+        self.refresh_recent();
         self.artists = self.index.artists().unwrap_or_default();
         self.albums = self.index.albums().unwrap_or_default();
         self.genres = self.index.genres().unwrap_or_default();
@@ -361,6 +433,16 @@ impl Utahime {
         self.folders = self.index.folders().unwrap_or_default();
         self.reload_drill();
         self.rebuild_visible();
+    }
+
+    /// Reloads the Recently Played history from the index.
+    fn refresh_recent(&mut self) {
+        self.recent = self.index.recent_tracks(60).unwrap_or_default();
+        let week_ago = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64)
+            - 7 * 24 * 60 * 60;
+        self.recent_plays = self.index.plays_since(week_ago).unwrap_or(0);
     }
 
     fn reload_drill(&mut self) {
@@ -441,7 +523,7 @@ impl Utahime {
         self.save_last_played(true);
         self.adopt_track(&track);
         self.player.set_volume(self.volume);
-        self.player.set_dsp(self.dsp);
+        self.player.set_dsp(self.effective_dsp());
         self.player.play(track.path);
         self.refresh_next();
     }
@@ -451,10 +533,16 @@ impl Utahime {
     /// The engine calls this path when it crosses into the preloaded next file on its own.
     fn adopt_track(&mut self, track: &Track) {
         self.covers.request(&track.path);
+        self.library.record_play(track.id);
+        // Mirror the play immediately; the index catches up on the next refresh.
+        self.recent.retain(|entry| entry.id != track.id);
+        self.recent.insert(0, track.clone());
+        self.recent.truncate(60);
+        self.recent_plays = self.recent_plays.saturating_add(1);
         self.lyrics.show(&track.path);
         self.lyric_line = None;
         self.lyric_scroll = None;
-        self.select_palette(&track.album);
+        self.select_palette(track);
         self.now_playing = Some(track.clone());
         self.pending_notification = Some(track.clone());
         self.position_ms = 0;
@@ -464,26 +552,75 @@ impl Utahime {
         self.state = PlayerState::Playing;
     }
 
-    /// Tells the engine which file follows, so it can start it without a gap.
+    /// Tells the engine which files follow, so it can keep playing even when the window is
+    /// unfocused, and can skip over files that no longer decode.
     fn refresh_next(&self) {
-        self.player
-            .set_next(self.queue.peek_next(true).map(|track| track.path.clone()));
+        let upcoming = self
+            .queue
+            .upcoming(true, 8)
+            .into_iter()
+            .map(|track| track.path.clone())
+            .collect();
+        self.player.set_upcoming(upcoming);
     }
 
-    /// Sends the current sound settings to the playback thread.
+    /// Sends the current sound settings to the playback thread and saves them for next launch.
     fn apply_dsp(&mut self) {
-        self.player.set_dsp(self.dsp);
+        self.player.set_dsp(self.effective_dsp());
+        self.save_dsp();
     }
 
-    /// Uses the cached palette for `album`, or the fallback until its cover is read.
-    fn select_palette(&mut self, album: &str) {
-        self.palette_album = Some(album.to_owned());
-        self.palette = self
-            .index
-            .palette(album)
-            .ok()
-            .flatten()
-            .unwrap_or_else(Palette::fallback);
+    /// The DSP settings the engine should use, with the bands muted while the EQ is off.
+    fn effective_dsp(&self) -> DspSettings {
+        let mut settings = self.dsp;
+        if !self.eq_enabled {
+            settings.equalizer = [0.0; BANDS];
+        }
+        settings
+    }
+
+    /// Persists the equalizer, tone, and speed settings in the library index.
+    fn save_dsp(&self) {
+        let gains: Vec<String> = self
+            .dsp
+            .equalizer
+            .iter()
+            .map(|gain| gain.to_string())
+            .collect();
+        self.library.set_setting("dsp_equalizer", gains.join(","));
+        self.library
+            .set_setting("dsp_bass_boost", self.dsp.bass_boost.to_string());
+        self.library
+            .set_setting("dsp_reverb", self.dsp.reverb.to_string());
+        self.library
+            .set_setting("dsp_sound_field", self.dsp.sound_field.to_string());
+        self.library
+            .set_setting("dsp_speed", self.dsp.speed.to_string());
+        self.library
+            .set_setting("dsp_preamp", self.dsp.preamp.to_string());
+        self.library.set_setting(
+            "dsp_preset",
+            self.equalizer_preset
+                .map(|preset| preset.name())
+                .unwrap_or("Custom"),
+        );
+    }
+
+    /// Uses the cached palette for `track`, or the fallback until its cover is read.
+    fn select_palette(&mut self, track: &Track) {
+        self.palette_album = Some(track.album.clone());
+        // Keep the previous palette while the new cover loads: resetting to the fallback and
+        // then swapping back to the cover color made the theme flash on every track change.
+        if let Ok(Some(palette)) = self.index.palette(&track.album) {
+            self.palette = palette;
+        } else if let Some(palette) = self.covers.palette(&track.path) {
+            // The grid may have already decoded this cover before playback started, in which
+            // case no second result arrives to tint from.
+            self.palette = palette;
+            if track.album != UNKNOWN_ALBUM {
+                self.library.save_palette(track.album.clone(), palette);
+            }
+        }
     }
 
     fn advance(&mut self, auto: bool) {
@@ -510,6 +647,26 @@ impl Utahime {
             self.seek_to(0);
         } else if let Some(track) = self.queue.prev().cloned() {
             self.start(track);
+        }
+    }
+
+    /// Keyboard transport: Space plays or pauses, arrows seek, Shift+arrows change track.
+    ///
+    /// `key_pressed` ignores keys a focused text input or button already used, so typing in
+    /// the search box never starts playback.
+    fn handle_shortcuts(&mut self, ui: &mut Ui<'_>) {
+        if ui.key_pressed(Key::Space) {
+            self.toggle();
+        }
+        if ui.shortcut_pressed(Shortcut::new(Key::Right).shift()) {
+            self.advance(false);
+        } else if ui.key_pressed(Key::Right) {
+            self.seek_by(true, 5_000);
+        }
+        if ui.shortcut_pressed(Shortcut::new(Key::Left).shift()) {
+            self.go_back();
+        } else if ui.key_pressed(Key::Left) {
+            self.seek_by(false, 5_000);
         }
     }
 
@@ -588,13 +745,12 @@ impl Utahime {
     }
 
     fn report(&mut self, message: impl Into<String>) {
-        self.message = Some(message.into());
-        self.notice = None;
+        // Errors surface as a toast so they read the same everywhere and never shift the layout.
+        self.pending_toast = Some((message.into(), false));
     }
 
     fn notify(&mut self, message: impl Into<String>) {
-        self.notice = Some(message.into());
-        self.message = None;
+        self.pending_toast = Some((message.into(), true));
     }
 
     /// Flips the favourite mark, updating the icon before the worker confirms.
@@ -619,9 +775,20 @@ impl Utahime {
             if track.path != path || self.palette_album.as_deref() != Some(&track.album) {
                 continue;
             }
-            self.palette = palette;
-            if track.album != UNKNOWN_ALBUM {
-                self.library.save_palette(track.album.clone(), palette);
+            match palette {
+                Some(palette) => {
+                    // Only a real change retints the interface, so a repeated result never flickers.
+                    if self.palette != palette {
+                        self.palette = palette;
+                    }
+                    if track.album != UNKNOWN_ALBUM {
+                        self.library.save_palette(track.album.clone(), palette);
+                    }
+                }
+                None if self.index.palette(&track.album).ok().flatten().is_none() => {
+                    self.palette = Palette::fallback();
+                }
+                None => {}
             }
         }
     }
@@ -636,8 +803,10 @@ impl Utahime {
                     }
                 }
                 PlayerEvent::TrackEnded { .. } => self.advance(true),
-                PlayerEvent::TrackAdvanced { duration_ms, .. } => {
-                    if let Some(track) = self.queue.next(true).cloned() {
+                PlayerEvent::TrackAdvanced { path, duration_ms } => {
+                    // The engine may have skipped files that no longer decode, so the track it
+                    // started is not always the next queue position.
+                    if let Some(track) = self.queue.move_to_path(&path).cloned() {
                         self.adopt_track(&track);
                         if duration_ms > 0 {
                             self.duration_ms = duration_ms;
@@ -669,17 +838,14 @@ impl Utahime {
         for event in self.library.drain() {
             match event {
                 LibraryEvent::ScanStarted(root) => {
-                    self.message = None;
-                    self.notice = None;
-                    self.scan_status = Some(format!("Scanning {}…", display_name(&root)));
+                    self.notify(format!("Scanning {}…", display_name(&root)));
                 }
                 LibraryEvent::ScanFinished { report, error } => {
                     if let Some(error) = error {
-                        self.scan_status = None;
                         self.report(error);
                     } else {
-                        self.scan_status = Some(format!(
-                            "{} files · {} new · {} updated · {} removed",
+                        self.notify(format!(
+                            "Scanned {} files · {} new · {} updated · {} removed",
                             report.files, report.added, report.updated, report.removed
                         ));
                     }
@@ -688,11 +854,23 @@ impl Utahime {
                 | LibraryEvent::PlaylistsChanged
                 | LibraryEvent::FavouritesChanged => self.refresh(),
                 LibraryEvent::FolderRemoved { path, removed } => {
-                    self.scan_status = Some(format!(
+                    self.notify(format!(
                         "Removed {} ({} tracks)",
                         display_name(&path),
                         removed
                     ));
+                }
+                LibraryEvent::CleanupFinished { report } => {
+                    if report.is_empty() {
+                        self.notify("Library is clean — no dead tracks found");
+                    } else {
+                        self.notify(format!(
+                            "Removed {} dead tracks ({} missing · {} blank)",
+                            report.removed(),
+                            report.missing,
+                            report.blank
+                        ));
+                    }
                 }
                 LibraryEvent::Error(error) => self.report(error),
             }
@@ -717,7 +895,14 @@ impl Utahime {
             self.custom_accent.clone(),
             self.dynamic_accent,
         );
-        if self.applied_theme.as_ref() == Some(&key) {
+        if self.applied_theme.as_ref().is_some_and(|applied| {
+            applied.0 == ui.window()
+                && applied.1 == key.0
+                && applied.2 == key.1
+                && applied.3 == key.2
+                && applied.4 == key.3
+                && applied.5 == key.4
+        }) {
             return;
         }
         let mut palette = if self.dynamic_accent {
@@ -730,7 +915,7 @@ impl Utahime {
         }
         ui.set_themes(stitch_theme(&palette, false), stitch_theme(&palette, true));
         ui.set_appearance(self.appearance);
-        self.applied_theme = Some(key);
+        self.applied_theme = Some((ui.window(), key.0, key.1, key.2, key.3, key.4));
     }
 
     /// Shows a track-change notification when the window is in the background.
@@ -751,6 +936,7 @@ impl Utahime {
         for key in notifications.clicked() {
             if key == "now-playing" {
                 ui.focus_window();
+                // todo!("fix this the ui doesnot enter focus when on another app");
             }
         }
         let Some(track) = pending else {
@@ -768,7 +954,10 @@ impl Utahime {
     }
 
     /// Connects the OS media controls once, applies their requests, and publishes the state.
-    fn service_media(&mut self, ui: &mut Ui<'_>) {
+    ///
+    /// Returns the request that needs the window layer so the caller can carry it out: this runs
+    /// from `App::update` as well, where a minimized window has no drawing surface.
+    fn drain_media(&mut self) -> Option<MediaCommand> {
         if self.media.is_none() && !self.media_off {
             match MediaSession::connect(Arc::clone(&self.wake)) {
                 Ok(media) => self.media = Some(media),
@@ -778,10 +967,8 @@ impl Utahime {
                 }
             }
         }
-        let commands = match self.media.as_ref() {
-            Some(media) => media.events(),
-            None => return,
-        };
+        let commands = self.media.as_ref()?.events();
+        let mut window_request = None;
         for command in commands {
             match command {
                 MediaCommand::Play => self.resume(),
@@ -799,12 +986,12 @@ impl Utahime {
                     self.volume = volume.clamp(0.0, 1.0);
                     self.player.set_volume(self.volume);
                 }
-                MediaCommand::Raise => ui.focus_window(),
-                MediaCommand::Quit => ui.quit(),
+                MediaCommand::Raise => window_request = Some(MediaCommand::Raise),
+                MediaCommand::Quit => window_request = Some(MediaCommand::Quit),
             }
         }
         let Some(media) = self.media.as_mut() else {
-            return;
+            return window_request;
         };
         let published = media.publish(
             self.now_playing.as_ref(),
@@ -816,6 +1003,16 @@ impl Utahime {
             tracing::warn!(%error, "could not update the OS media controls");
             self.media = None;
             self.media_off = true;
+        }
+        window_request
+    }
+
+    /// Applies OS media requests inside a frame, including the ones that need a window.
+    fn service_media(&mut self, ui: &mut Ui<'_>) {
+        match self.drain_media() {
+            Some(MediaCommand::Raise) => ui.focus_window(),
+            Some(MediaCommand::Quit) => ui.quit(),
+            _ => {}
         }
     }
 
@@ -839,13 +1036,43 @@ impl Utahime {
 impl App for Utahime {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.wake.set(ui.waker());
+        // The main window opens maximized, and reopens that way after the mini player, so the
+        // layout always has the full screen instead of just the minimum size.
+        if ui.window() == Window::MAIN && self.maximize_main {
+            ui.set_window_maximized(true);
+            self.maximize_main = false;
+        }
         self.poll();
         self.apply_theme(ui);
+        // The window title names the track while it plays and the app otherwise.
+        let title = match (&self.now_playing, self.state) {
+            (Some(track), PlayerState::Playing) if !track.artist.trim().is_empty() => {
+                format!("{} — {}", track.title, track.artist)
+            }
+            (Some(track), PlayerState::Playing) => track.title.clone(),
+            _ => "Utahime".to_owned(),
+        };
+        ui.set_title(title);
         self.service_notifications(ui);
         self.service_media(ui);
         self.service_sleep_timer();
+        self.handle_shortcuts(ui);
+
+        if let Some((message, success)) = self.pending_toast.take() {
+            if success {
+                ui.toast(message).success();
+            } else {
+                ui.toast(message).danger();
+            }
+        }
 
         if self.state == PlayerState::Playing {
+            ui.request_repaint_after(Duration::from_millis(50));
+        }
+        // A finished cover or lyric file arrives on a worker thread, which cannot wake the
+        // window itself. Keep a short repaint loop alive until the queues are empty so the
+        // interface never sits on "Loading…" until the next mouse move.
+        if self.covers.is_loading() || self.lyrics.loading() {
             ui.request_repaint_after(Duration::from_millis(50));
         }
 
@@ -862,6 +1089,18 @@ impl App for Utahime {
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.wake.set(app.waker());
+        if app.windows().is_empty() {
+            app.quit();
+            return;
+        }
+        // Runs on every wake, including when the window is minimized and nothing draws: a track
+        // that ends or a media key still moves the queue instead of waiting for a focus change.
+        self.poll();
+        match self.drain_media() {
+            Some(MediaCommand::Raise) => app.focus_window(Window::MAIN),
+            Some(MediaCommand::Quit) => app.quit(),
+            _ => {}
+        }
     }
 }
 
@@ -877,6 +1116,55 @@ fn preset_options() -> Vec<(Option<EqualizerPreset>, &'static str)> {
     let mut options = vec![(None, "Custom")];
     options.extend(EqualizerPreset::ALL.map(|preset| (Some(preset), preset.name())));
     options
+}
+
+/// Reads the persisted sound settings, falling back to the defaults for missing values.
+fn restore_dsp(lookup: impl Fn(&str) -> Option<String>) -> (DspSettings, Option<EqualizerPreset>) {
+    let mut dsp = DspSettings::default();
+    if let Some(value) = lookup("dsp_equalizer") {
+        let gains: Vec<f32> = value
+            .split(',')
+            .filter_map(|gain| gain.trim().parse::<f32>().ok())
+            .collect();
+        if gains.len() == BANDS {
+            dsp.equalizer.copy_from_slice(&gains);
+        }
+    }
+    let number = |key: &str, fallback: f32| {
+        lookup(key)
+            .and_then(|value| value.parse::<f32>().ok())
+            .unwrap_or(fallback)
+    };
+    dsp.bass_boost = number("dsp_bass_boost", dsp.bass_boost);
+    dsp.reverb = number("dsp_reverb", dsp.reverb);
+    dsp.sound_field = number("dsp_sound_field", dsp.sound_field);
+    dsp.speed = number("dsp_speed", dsp.speed);
+    dsp.preamp = number("dsp_preamp", dsp.preamp);
+    let preset = match lookup("dsp_preset") {
+        Some(name) => EqualizerPreset::ALL
+            .into_iter()
+            .find(|preset| preset.name() == name),
+        None => Some(EqualizerPreset::Flat),
+    };
+    (dsp.clamped(), preset)
+}
+
+/// The value stored for a ReplayGain mode.
+fn replay_gain_key(mode: ReplayGain) -> &'static str {
+    match mode {
+        ReplayGain::Off => "off",
+        ReplayGain::Track => "track",
+        ReplayGain::Album => "album",
+    }
+}
+
+/// Reads a stored ReplayGain mode.
+fn replay_gain_from_key(value: &str) -> ReplayGain {
+    match value {
+        "track" => ReplayGain::Track,
+        "album" => ReplayGain::Album,
+        _ => ReplayGain::Off,
+    }
 }
 
 /// How strongly one lyric line is emphasised: 1 on the active line, fading with distance.
@@ -952,15 +1240,37 @@ fn database_path() -> anyhow::Result<PathBuf> {
 
 /// Builds the window options and runs the app.
 pub fn run() -> anyhow::Result<()> {
+    cpui::run(main_options(), Utahime::new()?).map_err(|error| anyhow::anyhow!(error))?;
+    Ok(())
+}
+
+/// Options for the main window, including the bundled icon.
+pub(crate) fn main_options() -> Options {
+    // The top bar is the title bar: without system decorations the window controls live in
+    // it, dragging its empty space moves the window, and the content size has a floor so a
+    // resize cannot squeeze the layout into unreadable slivers.
     let mut options = Options::new("Utahime")
         .size(1100, 720)
-        .min_size(760, 480)
-        .app_id("utahime");
+        .min_size(960, 600)
+        .decorations(false)
+        .app_id("com.alaricsenpai.utahime");
     if let Some(icon) = app_icon() {
         options = options.icon(icon);
     }
-    cpui::run(options, Utahime::new()?).map_err(|error| anyhow::anyhow!(error))?;
-    Ok(())
+    options
+}
+
+/// Options for the floating mini player.
+pub(crate) fn mini_options() -> Options {
+    let mut options = Options::new("Utahime")
+        .size(400, 136)
+        .resizable(false)
+        .decorations(false)
+        .app_id("com.alaricsenpai.utahime");
+    if let Some(icon) = app_icon() {
+        options = options.icon(icon);
+    }
+    options
 }
 
 /// Loads the bundled official app icon for the window and dock/taskbar.
@@ -1015,6 +1325,42 @@ mod tests {
         assert_eq!(options[1].0, Some(EqualizerPreset::Normal));
         assert!(options.contains(&(Some(EqualizerPreset::Jazz), "Jazz")));
         assert_eq!(BAND_LABELS.len(), BANDS);
+    }
+
+    #[test]
+    fn the_equalizer_state_is_restored_from_saved_settings() {
+        let saved = std::collections::HashMap::from([
+            ("dsp_equalizer", "6,5,2.5,0,0,-1,-1.5,0,1.5,2.5".to_owned()),
+            ("dsp_bass_boost", "0.5".to_owned()),
+            ("dsp_reverb", "0.25".to_owned()),
+            ("dsp_sound_field", "1.5".to_owned()),
+            ("dsp_speed", "1.25".to_owned()),
+            ("dsp_preamp", "-3.5".to_owned()),
+            ("dsp_preset", "Dance".to_owned()),
+        ]);
+        let (dsp, preset) = restore_dsp(|key| saved.get(key).cloned());
+        assert_eq!(preset, Some(EqualizerPreset::Dance));
+        assert_eq!(dsp.equalizer, EqualizerPreset::Dance.gains());
+        assert!((dsp.bass_boost - 0.5).abs() < f32::EPSILON);
+        assert!((dsp.reverb - 0.25).abs() < f32::EPSILON);
+        assert!((dsp.sound_field - 1.5).abs() < f32::EPSILON);
+        assert!((dsp.speed - 1.25).abs() < f32::EPSILON);
+        assert!((dsp.preamp + 3.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn replay_gain_modes_round_trip_through_their_setting() {
+        for mode in [ReplayGain::Off, ReplayGain::Track, ReplayGain::Album] {
+            assert_eq!(replay_gain_from_key(replay_gain_key(mode)), mode);
+        }
+    }
+
+    #[test]
+    fn sound_settings_default_when_nothing_is_saved() {
+        let (dsp, preset) = restore_dsp(|_| None);
+        assert_eq!(dsp.equalizer, [0.0; BANDS]);
+        assert_eq!(preset, Some(EqualizerPreset::Flat));
+        assert!(dsp.is_flat());
     }
 
     #[test]

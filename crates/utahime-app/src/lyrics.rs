@@ -4,14 +4,16 @@
 //! current track keeps its parsed lyrics; switching tracks replaces them.
 
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use utahime_lyrics::{Lyrics, load_sidecar};
 
-/// Lyric files kept after they load. The current track and the ones just played.
-const CACHE_LIMIT: usize = 4;
+/// Lyric files kept after they load: the current track and the ones around it, so stepping
+/// back and forth never reloads and never blanks the panel.
+const CACHE_LIMIT: usize = 32;
 
 /// Loads sidecar lyrics on a worker thread.
 pub struct LyricsLoader {
@@ -38,7 +40,10 @@ impl LyricsLoader {
             .name("utahime-lyrics".to_owned())
             .spawn(move || {
                 for path in request_rx {
-                    let lyrics = load_sidecar(&path);
+                    // Never let one malformed lyric file take the worker down; treat it as missing.
+                    let lyrics = catch_unwind(AssertUnwindSafe(|| load_sidecar(&path)))
+                        .ok()
+                        .flatten();
                     if result_tx.send((path, lyrics)).is_err() {
                         break;
                     }
@@ -62,11 +67,24 @@ impl LyricsLoader {
         if self.cache.contains_key(&path) || self.pending.contains(&path) {
             return;
         }
-        if self.cache.len() >= CACHE_LIMIT {
-            self.cache.clear();
+        // Make room without dropping the track that is playing right now.
+        while self.cache.len() >= CACHE_LIMIT {
+            let evict = self
+                .cache
+                .keys()
+                .find(|candidate| **candidate != path)
+                .cloned();
+            let Some(evict) = evict else {
+                break;
+            };
+            self.cache.remove(&evict);
         }
         self.pending.insert(path.clone());
-        let _ = self.requests.send(path);
+        if self.requests.send(path.clone()).is_err() {
+            // The worker has stopped; fail closed instead of showing "Loading…" forever.
+            self.pending.remove(&path);
+            self.cache.insert(path, None);
+        }
     }
 
     /// Forgets the current track while an old result may still be in flight.

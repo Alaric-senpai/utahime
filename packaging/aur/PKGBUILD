@@ -1,0 +1,31 @@
+# Maintainer: Alaric-senpai <ckagenou96@gmail.com>
+# Binary package: the release tarball is the source, so nothing is compiled here.
+# The release workflow fills in pkgver and sha256sums for the published tarball.
+pkgname=utahime-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="A fast, low-memory local music player"
+arch=('x86_64')
+url="https://github.com/alaricsenpai/utahime"
+license=('MIT' 'Apache-2.0')
+depends=('libx11' 'libxcb' 'libxkbcommon' 'wayland' 'fontconfig' 'alsa-lib')
+provides=('utahime')
+conflicts=('utahime' 'utahime-git')
+options=('!strip' '!debug')
+source=("utahime-${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/utahime-${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  local archive="utahime-${pkgver}-linux-x86_64"
+  install -Dm755 "${srcdir}/${archive}/utahime" "${pkgdir}/usr/bin/utahime"
+  install -Dm644 "${srcdir}/${archive}/assets/com.alaricsenpai.utahime.desktop" \
+    "${pkgdir}/usr/share/applications/com.alaricsenpai.utahime.desktop"
+  local size
+  for size in 32 48 64 128 256 512; do
+    install -Dm644 "${srcdir}/${archive}/assets/icons/${size}x${size}.png" \
+      "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/utahime.png"
+  done
+  install -Dm644 "${srcdir}/${archive}/LICENSE" "${pkgdir}/usr/share/licenses/utahime/LICENSE"
+  install -Dm644 "${srcdir}/${archive}/LICENSE-MIT" "${pkgdir}/usr/share/licenses/utahime/LICENSE-MIT"
+  install -Dm644 "${srcdir}/${archive}/LICENSE-APACHE" "${pkgdir}/usr/share/licenses/utahime/LICENSE-APACHE"
+}

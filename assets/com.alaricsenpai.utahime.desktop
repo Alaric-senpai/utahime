@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Utahime
+GenericName=Music Player
+Comment=Play local music with synced lyrics
+Exec=utahime %U
+Icon=utahime
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/x-vorbis+ogg;audio/wav;audio/mp4;audio/aac;audio/x-m4a;
+StartupWMClass=com.alaricsenpai.utahime
+Keywords=music;audio;player;lyrics;local;

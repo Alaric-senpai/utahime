@@ -3,10 +3,14 @@
 //! One thread owns the decoder and the audio device. The UI sends [`PlayerCommand`]s and polls
 //! [`PlayerEvent`]s, so decoding and device I/O never run on the UI thread.
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+use lofty::file::TaggedFileExt;
+use lofty::tag::ItemKey;
 
 use crate::AudioError;
 use crate::decode::{AudioSource, SourceFormat};
@@ -28,6 +32,18 @@ pub enum PlayerState {
     Paused,
 }
 
+/// How ReplayGain tags adjust the playback level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplayGain {
+    /// Leave the level alone.
+    #[default]
+    Off,
+    /// Normalize each track on its own.
+    Track,
+    /// Normalize by album, keeping the relative levels within it.
+    Album,
+}
+
 /// Work sent to the playback thread.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlayerCommand {
@@ -47,8 +63,12 @@ pub enum PlayerCommand {
     SetVolume(u16),
     /// Replace the equalizer, tone, stereo, and speed settings.
     SetDsp(DspSettings),
-    /// Preload the file to play when the current one ends, or clear it.
-    SetNext(Option<PathBuf>),
+    /// Replace the files that may play when the current one ends, in order, or clear them.
+    SetUpcoming(Vec<PathBuf>),
+    /// Set the crossfade length in seconds; 0 turns it off.
+    SetCrossfade(f32),
+    /// Choose how ReplayGain tags adjust the level.
+    SetReplayGain(ReplayGain),
     /// End the playback thread.
     Shutdown,
 }
@@ -163,9 +183,24 @@ impl Player {
         let _ = self.commands.send(PlayerCommand::SetDsp(settings));
     }
 
-    /// Preloads the file to play when the current one ends, or clears it with `None`.
-    pub fn set_next(&self, next: Option<PathBuf>) {
-        let _ = self.commands.send(PlayerCommand::SetNext(next));
+    /// Replaces the files that may play when the current one ends, in order.
+    ///
+    /// The playback thread opens the first one ahead of the boundary and skips any file that
+    /// no longer decodes, so playback continues even when the interface is not drawing.
+    pub fn set_upcoming(&self, upcoming: Vec<PathBuf>) {
+        let _ = self.commands.send(PlayerCommand::SetUpcoming(upcoming));
+    }
+
+    /// Sets the crossfade length in seconds; 0 turns it off.
+    pub fn set_crossfade(&self, seconds: f32) {
+        let _ = self
+            .commands
+            .send(PlayerCommand::SetCrossfade(seconds.clamp(0.0, 12.0)));
+    }
+
+    /// Chooses how ReplayGain tags adjust the level.
+    pub fn set_replay_gain(&self, mode: ReplayGain) {
+        let _ = self.commands.send(PlayerCommand::SetReplayGain(mode));
     }
 
     /// Takes the next event without blocking.
@@ -206,7 +241,7 @@ struct Engine {
     factory: OutputFactory,
     events: Sender<PlayerEvent>,
     source: Option<AudioSource>,
-    next: Option<PreparedNext>,
+    upcoming: VecDeque<PreparedNext>,
     output: Option<Box<dyn Output>>,
     state: PlayerState,
     volume: f32,
@@ -216,6 +251,12 @@ struct Engine {
     duration_ms: u64,
     current_path: Option<PathBuf>,
     last_position_ms: u64,
+    /// Crossfade length in seconds; 0 turns the fade off.
+    crossfade_secs: f32,
+    /// How ReplayGain tags adjust the level.
+    replay_gain: ReplayGain,
+    /// The ReplayGain correction for the current track, in decibels.
+    gain_db: f32,
 }
 
 impl Engine {
@@ -224,7 +265,7 @@ impl Engine {
             factory,
             events,
             source: None,
-            next: None,
+            upcoming: VecDeque::new(),
             output: None,
             state: PlayerState::Stopped,
             volume: 1.0,
@@ -234,6 +275,9 @@ impl Engine {
             duration_ms: 0,
             current_path: None,
             last_position_ms: 0,
+            crossfade_secs: 0.0,
+            replay_gain: ReplayGain::Off,
+            gain_db: 0.0,
         }
     }
 
@@ -290,7 +334,16 @@ impl Engine {
                     dsp.update(self.dsp_settings);
                 }
             }
-            PlayerCommand::SetNext(next) => self.prepare_next(next),
+            PlayerCommand::SetUpcoming(next) => self.prepare_upcoming(next),
+            PlayerCommand::SetCrossfade(seconds) => self.crossfade_secs = seconds.clamp(0.0, 12.0),
+            PlayerCommand::SetReplayGain(mode) => {
+                self.replay_gain = mode;
+                self.gain_db = self
+                    .current_path
+                    .as_deref()
+                    .map(|path| replay_gain_db(path, mode))
+                    .unwrap_or(0.0);
+            }
             PlayerCommand::Shutdown => {
                 self.stop();
                 return false;
@@ -301,7 +354,7 @@ impl Engine {
 
     fn start(&mut self, path: PathBuf) {
         self.stop();
-        self.next = None;
+        self.upcoming.clear();
         let source = match AudioSource::open(&path) {
             Ok(source) => source,
             Err(error) => {
@@ -309,7 +362,8 @@ impl Engine {
                     "Could not play {}: {error}",
                     path.display()
                 )));
-                self.emit(PlayerEvent::StateChanged(PlayerState::Stopped));
+                self.current_path = Some(path.clone());
+                self.finish_track();
                 return;
             }
         };
@@ -320,6 +374,7 @@ impl Engine {
         self.position_frames = 0;
         self.last_position_ms = 0;
         self.current_path = Some(path.clone());
+        self.gain_db = replay_gain_db(&path, self.replay_gain);
         self.open_output(format);
         if let Some(dsp) = self.dsp.as_mut() {
             dsp.reset();
@@ -369,7 +424,7 @@ impl Engine {
             output.close();
         }
         self.source = None;
-        self.next = None;
+        self.upcoming.clear();
         self.current_path = None;
         self.position_frames = 0;
         self.last_position_ms = 0;
@@ -422,6 +477,10 @@ impl Engine {
             Ok(value) => value,
             Err(error) => {
                 self.emit(PlayerEvent::Error(error.to_string()));
+                // A damaged file must not end the session: drop to the next track instead.
+                if self.start_next() {
+                    return;
+                }
                 self.finish_track();
                 return;
             }
@@ -444,9 +503,11 @@ impl Engine {
         if let Some(dsp) = self.dsp.as_mut() {
             dsp.process(&mut chunk);
         }
-        if (self.volume - 1.0).abs() > 0.000_1 {
+        self.apply_crossfade(&mut chunk, format);
+        let gain = self.volume * 10f32.powf(self.gain_db / 20.0);
+        if (gain - 1.0).abs() > 0.000_1 {
             for sample in &mut chunk {
-                *sample *= self.volume;
+                *sample *= gain;
             }
         }
         let Some(output) = self.output.as_mut() else {
@@ -472,56 +533,64 @@ impl Engine {
     }
 
     /// Opens the next file for reading, so the transition skips probing at the boundary.
-    fn prepare_next(&mut self, next: Option<PathBuf>) {
-        let Some(path) = next else {
-            self.next = None;
-            return;
-        };
-        if self
-            .next
-            .as_ref()
-            .is_some_and(|prepared| prepared.path == path)
-        {
-            return;
+    /// Replaces the list of files that may follow the current track.
+    ///
+    /// Only the first one is opened ahead of time: opening every file in a large queue would
+    /// repeat the scan's work on the playback thread.
+    fn prepare_upcoming(&mut self, paths: Vec<PathBuf>) {
+        self.upcoming.clear();
+        let mut paths = paths.into_iter();
+        if let Some(path) = paths.next() {
+            let source = AudioSource::open(&path).ok();
+            self.upcoming.push_back(PreparedNext { path, source });
         }
-        let source = AudioSource::open(&path).ok();
-        self.next = Some(PreparedNext { path, source });
+        self.upcoming
+            .extend(paths.map(|path| PreparedNext { path, source: None }));
     }
 
-    /// Crosses into the preloaded track. Returns `false` when there is none to start.
+    /// Crosses into the next playable file, skipping any that no longer decode.
+    ///
+    /// Returns `false` when the queue is exhausted so the caller can report the end of the
+    /// playlist. Because the list lives on the playback thread, an unfocused or minimized
+    /// window no longer stalls the transition between tracks.
     fn start_next(&mut self) -> bool {
-        let Some(mut prepared) = self.next.take() else {
-            return false;
-        };
-        let source = match prepared.source.take() {
-            Some(source) => source,
-            None => match AudioSource::open(&prepared.path) {
-                Ok(source) => source,
-                Err(error) => {
-                    self.emit(PlayerEvent::Error(format!(
-                        "Could not play {}: {error}",
-                        prepared.path.display()
-                    )));
-                    return false;
-                }
-            },
-        };
-        let format = source.format();
-        let duration_ms = source.duration_ms();
-        self.source = Some(source);
-        self.duration_ms = duration_ms;
-        self.position_frames = 0;
-        self.last_position_ms = 0;
-        self.current_path = Some(prepared.path.clone());
-        self.open_output(format);
-        if let Some(dsp) = self.dsp.as_mut() {
-            dsp.reset();
+        while let Some(mut prepared) = self.upcoming.pop_front() {
+            let source = match prepared.source.take() {
+                Some(source) => source,
+                None => match AudioSource::open(&prepared.path) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        self.emit(PlayerEvent::Error(format!(
+                            "Skipped unplayable file {}: {error}",
+                            prepared.path.display()
+                        )));
+                        continue;
+                    }
+                },
+            };
+            let format = source.format();
+            let duration_ms = source.duration_ms();
+            self.source = Some(source);
+            self.duration_ms = duration_ms;
+            self.position_frames = 0;
+            self.last_position_ms = 0;
+            self.current_path = Some(prepared.path.clone());
+            self.gain_db = replay_gain_db(&prepared.path, self.replay_gain);
+            self.open_output(format);
+            if let Some(dsp) = self.dsp.as_mut() {
+                dsp.reset();
+            }
+            // Open the new head ahead of time, so the following boundary stays gapless.
+            if let Some(head) = self.upcoming.front_mut() {
+                head.source = AudioSource::open(&head.path).ok();
+            }
+            self.emit(PlayerEvent::TrackAdvanced {
+                path: prepared.path,
+                duration_ms,
+            });
+            return true;
         }
-        self.emit(PlayerEvent::TrackAdvanced {
-            path: prepared.path,
-            duration_ms,
-        });
-        true
+        false
     }
 
     fn finish_track(&mut self) {
@@ -532,7 +601,6 @@ impl Engine {
             output.close();
         }
         self.source = None;
-        self.next = None;
         let path = self.current_path.take();
         self.position_frames = 0;
         self.last_position_ms = 0;
@@ -591,9 +659,54 @@ impl Engine {
             .unwrap_or(0)
     }
 
+    /// Ramps a track in and out so track changes fade instead of cutting.
+    fn apply_crossfade(&self, chunk: &mut [f32], format: SourceFormat) {
+        if self.crossfade_secs <= 0.0 || self.duration_ms == 0 {
+            return;
+        }
+        let channels = usize::from(format.channels.max(1));
+        let rate = u64::from(format.sample_rate.max(1));
+        let total = self.duration_ms.saturating_mul(rate) / 1_000;
+        let fade = ((self.crossfade_secs * format.sample_rate as f32) as u64).min(total / 2);
+        if fade == 0 {
+            return;
+        }
+        for (offset, frame) in chunk.chunks_exact_mut(channels).enumerate() {
+            let position = self.position_frames + offset as u64;
+            let rising = position as f32 / fade as f32;
+            let falling = total.saturating_sub(position) as f32 / fade as f32;
+            let gain = rising.min(falling).min(1.0);
+            if gain < 1.0 {
+                for sample in frame {
+                    *sample *= gain;
+                }
+            }
+        }
+    }
+
     fn emit(&self, event: PlayerEvent) {
         let _ = self.events.send(event);
     }
+}
+
+/// Reads the ReplayGain correction for `path`, in decibels, for the chosen mode.
+fn replay_gain_db(path: &Path, mode: ReplayGain) -> f32 {
+    let key = match mode {
+        ReplayGain::Off => return 0.0,
+        ReplayGain::Track => ItemKey::ReplayGainTrackGain,
+        ReplayGain::Album => ItemKey::ReplayGainAlbumGain,
+    };
+    let Ok(tagged) = lofty::read_from_path(path) else {
+        return 0.0;
+    };
+    let Some(tag) = tagged.primary_tag().or_else(|| tagged.tags().first()) else {
+        return 0.0;
+    };
+    tag.get_string(key)
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<f32>().ok())
+        .map(|gain| gain.clamp(-24.0, 24.0))
+        .unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -814,7 +927,7 @@ mod tests {
             }) as Box<dyn Output>)
         }));
         player.play(&first);
-        player.set_next(Some(second.clone()));
+        player.set_upcoming(vec![second.clone()]);
 
         let mut advanced = false;
         let mut ended = false;

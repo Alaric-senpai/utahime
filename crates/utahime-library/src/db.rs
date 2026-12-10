@@ -28,6 +28,29 @@ pub enum LibraryError {
     Invalid(String),
 }
 
+/// What one pass of dead-track cleanup changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanupReport {
+    /// Rows dropped because the file is gone.
+    pub missing: usize,
+    /// Rows dropped because the file holds no playable audio.
+    pub blank: usize,
+}
+
+impl CleanupReport {
+    /// Every row the pass dropped.
+    #[must_use]
+    pub fn removed(&self) -> usize {
+        self.missing + self.blank
+    }
+
+    /// Whether nothing was dropped.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.removed() == 0
+    }
+}
+
 /// The reserved identity of the Liked Songs playlist.
 ///
 /// It is backed by the favourites table instead of a row in `playlists`, so a like is always
@@ -135,7 +158,13 @@ impl Library {
              CREATE TABLE IF NOT EXISTS settings (
                  key   TEXT PRIMARY KEY,
                  value TEXT NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS play_history (
+                 track_id  INTEGER NOT NULL
+                     REFERENCES tracks(id) ON DELETE CASCADE,
+                 played_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS play_history_time ON play_history(played_at);",
         )?;
         Ok(Self { conn })
     }
@@ -180,6 +209,20 @@ impl Library {
             }
 
             let tags = read_metadata(path);
+            // A file that cannot be decoded is not indexed, so a rescan never brings back
+            // the dead tracks that cleanup removed.
+            if size == 0 || tags.duration_ms == 0 {
+                tracing::warn!(path = %path.display(), "skipping unreadable audio file");
+                report.failed += 1;
+                if known.is_some() {
+                    tx.execute(
+                        "DELETE FROM tracks WHERE path = ?1",
+                        params![path.to_string_lossy()],
+                    )?;
+                    report.removed += 1;
+                }
+                continue;
+            }
             let is_new = known.is_none();
             upsert_track(&tx, path, &tags, mtime, size)?;
             if is_new {
@@ -203,6 +246,46 @@ impl Library {
             "INSERT OR IGNORE INTO folders(path) VALUES (?1)",
             params![root.to_string_lossy()],
         )?;
+        tx.commit()?;
+        Ok(report)
+    }
+    /// Drops tracks that can no longer be played: deleted files, empty files, and files
+    /// whose audio is shorter than a second.
+    ///
+    /// The player skips unreadable files on its own, but pruning the index keeps the browse
+    /// views and the queue honest about what is still on disk. Rows are removed in one
+    /// transaction so a failure partway leaves the index unchanged.
+    pub fn clean_blank_audios(&mut self) -> Result<CleanupReport, LibraryError> {
+        let tracks = self.all_tracks()?;
+        if tracks.is_empty() {
+            return Ok(CleanupReport::default());
+        }
+        let mut report = CleanupReport::default();
+        let mut dead = Vec::new();
+        for track in &tracks {
+            match std::fs::metadata(&track.path) {
+                Ok(metadata) if metadata.len() == 0 => {
+                    report.blank += 1;
+                    dead.push(track.id.0);
+                }
+                Ok(_) if track.duration_ms < 1_000 => {
+                    report.blank += 1;
+                    dead.push(track.id.0);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    report.missing += 1;
+                    dead.push(track.id.0);
+                }
+            }
+        }
+        if dead.is_empty() {
+            return Ok(report);
+        }
+        let tx = self.conn.transaction()?;
+        for id in dead {
+            tx.execute("DELETE FROM tracks WHERE id = ?1", params![id])?;
+        }
         tx.commit()?;
         Ok(report)
     }
@@ -349,6 +432,48 @@ impl Library {
         ))?;
         let rows = statement.query_map([], row_to_track)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Records that a track started playing, for the Recently Played view.
+    ///
+    /// History is capped so the table cannot grow without bound on a large local library.
+    pub fn record_play(&self, track: TrackId, played_at: i64) -> Result<(), LibraryError> {
+        self.conn.execute(
+            "INSERT INTO play_history (track_id, played_at) VALUES (?1, ?2)",
+            params![track.0, played_at],
+        )?;
+        self.conn.execute(
+            "DELETE FROM play_history WHERE rowid NOT IN (
+                 SELECT rowid FROM play_history ORDER BY played_at DESC LIMIT 500
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// The most recently played tracks, newest first, with duplicates collapsed.
+    pub fn recent_tracks(&self, limit: usize) -> Result<Vec<Track>, LibraryError> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {TRACK_COLUMNS_T} FROM (
+                 SELECT track_id, MAX(played_at) AS last_played
+                 FROM play_history GROUP BY track_id
+                 ORDER BY last_played DESC LIMIT ?1
+             ) h
+             JOIN tracks t ON t.id = h.track_id
+             ORDER BY h.last_played DESC"
+        ))?;
+        let rows = statement.query_map(params![limit as i64], row_to_track)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// How many tracks were started since `since` (a Unix timestamp).
+    pub fn plays_since(&self, since: i64) -> Result<usize, LibraryError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM play_history WHERE played_at >= ?1",
+            params![since],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     /// Adds or removes a track from the favourites, returning whether anything changed.
@@ -712,11 +837,35 @@ mod tests {
         path
     }
 
+    /// A short, valid WAV file so the scanner sees real decodable audio.
+    ///
+    /// The scanner now refuses files it cannot decode, so fixtures cannot be
+    /// arbitrary bytes anymore.
+    fn wav(seconds: u32, fill: u8) -> Vec<u8> {
+        let sample_rate = 8_000u32;
+        let data_len = sample_rate * seconds;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.extend_from_slice(&vec![fill; data_len as usize]);
+        bytes
+    }
+
     #[test]
     fn scan_indexes_audio_files_and_ignores_others() {
         let dir = tempfile::tempdir().expect("tempdir");
-        write_song(dir.path(), "Alpha.mp3", b"one");
-        write_song(dir.path(), "Beta.flac", b"two");
+        write_song(dir.path(), "Alpha.wav", &wav(2, 1));
+        write_song(dir.path(), "Beta.wav", &wav(2, 2));
         fs::write(dir.path().join("cover.jpg"), b"not audio").expect("write");
 
         let mut library = Library::open_in_memory().expect("open");
@@ -734,8 +883,8 @@ mod tests {
     #[test]
     fn rescan_skips_unchanged_and_updates_changed_files() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let alpha = write_song(dir.path(), "Alpha.mp3", b"one");
-        write_song(dir.path(), "Beta.flac", b"two");
+        let alpha = write_song(dir.path(), "Alpha.wav", &wav(2, 1));
+        write_song(dir.path(), "Beta.wav", &wav(2, 2));
         let mut library = Library::open_in_memory().expect("open");
         library.scan_folder(dir.path()).expect("first scan");
 
@@ -744,7 +893,7 @@ mod tests {
         assert_eq!(report.added, 0);
         assert_eq!(report.updated, 0);
 
-        fs::write(&alpha, b"one plus more bytes").expect("grow");
+        fs::write(&alpha, wav(3, 3)).expect("grow");
         let report = library.scan_folder(dir.path()).expect("third scan");
         assert_eq!(report.updated, 1, "size change must force a re-read");
         assert_eq!(report.unchanged, 1);
@@ -753,8 +902,8 @@ mod tests {
     #[test]
     fn rescan_removes_deleted_files() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let alpha = write_song(dir.path(), "Alpha.mp3", b"one");
-        write_song(dir.path(), "Beta.flac", b"two");
+        let alpha = write_song(dir.path(), "Alpha.wav", &wav(2, 1));
+        write_song(dir.path(), "Beta.wav", &wav(2, 2));
         let mut library = Library::open_in_memory().expect("open");
         library.scan_folder(dir.path()).expect("first scan");
 
@@ -767,7 +916,7 @@ mod tests {
     #[test]
     fn removed_folder_drops_its_tracks() {
         let dir = tempfile::tempdir().expect("tempdir");
-        write_song(dir.path(), "Alpha.mp3", b"one");
+        write_song(dir.path(), "Alpha.wav", &wav(2, 1));
         let mut library = Library::open_in_memory().expect("open");
         library.scan_folder(dir.path()).expect("scan");
         assert_eq!(library.folders().expect("folders").len(), 1);
@@ -781,8 +930,8 @@ mod tests {
     #[test]
     fn browse_queries_group_by_each_field() {
         let dir = tempfile::tempdir().expect("tempdir");
-        write_song(dir.path(), "Alpha.mp3", b"one");
-        write_song(dir.path(), "Beta.flac", b"two");
+        write_song(dir.path(), "Alpha.wav", &wav(2, 1));
+        write_song(dir.path(), "Beta.wav", &wav(2, 2));
         let mut library = Library::open_in_memory().expect("open");
         library.scan_folder(dir.path()).expect("scan");
 
@@ -821,8 +970,8 @@ mod tests {
     #[test]
     fn favourites_toggle_and_cascade() {
         let dir = tempfile::tempdir().expect("tempdir");
-        write_song(dir.path(), "Alpha.mp3", b"one");
-        write_song(dir.path(), "Beta.flac", b"two");
+        write_song(dir.path(), "Alpha.wav", &wav(2, 1));
+        write_song(dir.path(), "Beta.wav", &wav(2, 2));
         let mut library = Library::open_in_memory().expect("open");
         library.scan_folder(dir.path()).expect("scan");
         let tracks = library.all_tracks().expect("tracks");
@@ -875,8 +1024,8 @@ mod tests {
     #[test]
     fn playlists_keep_tracks_in_added_order_and_cascade() {
         let dir = tempfile::tempdir().expect("tempdir");
-        write_song(dir.path(), "Alpha.mp3", b"one");
-        write_song(dir.path(), "Beta.flac", b"two");
+        write_song(dir.path(), "Alpha.wav", &wav(2, 1));
+        write_song(dir.path(), "Beta.wav", &wav(2, 2));
         let mut library = Library::open_in_memory().expect("open");
         library.scan_folder(dir.path()).expect("scan");
 
@@ -959,7 +1108,7 @@ mod tests {
     #[test]
     fn track_lookup_by_id_round_trips() {
         let dir = tempfile::tempdir().expect("tempdir");
-        write_song(dir.path(), "Alpha.mp3", b"one");
+        write_song(dir.path(), "Alpha.wav", &wav(2, 1));
         let mut library = Library::open_in_memory().expect("open");
         library.scan_folder(dir.path()).expect("scan");
         let track = library.all_tracks().expect("tracks").remove(0);
@@ -1004,8 +1153,8 @@ mod tests {
     #[test]
     fn liked_songs_is_a_read_only_playlist_backed_by_favourites() {
         let dir = tempfile::tempdir().expect("tempdir");
-        write_song(dir.path(), "Alpha.mp3", b"one");
-        write_song(dir.path(), "Beta.flac", b"two");
+        write_song(dir.path(), "Alpha.wav", &wav(2, 1));
+        write_song(dir.path(), "Beta.wav", &wav(2, 2));
         let mut library = Library::open_in_memory().expect("open");
         library.scan_folder(dir.path()).expect("scan");
         let tracks = library.all_tracks().expect("tracks");
@@ -1047,8 +1196,8 @@ mod tests {
     #[test]
     fn latest_playlist_track_is_the_most_recently_added() {
         let dir = tempfile::tempdir().expect("tempdir");
-        write_song(dir.path(), "Alpha.mp3", b"one");
-        write_song(dir.path(), "Beta.flac", b"two");
+        write_song(dir.path(), "Alpha.wav", &wav(2, 1));
+        write_song(dir.path(), "Beta.wav", &wav(2, 2));
         let mut library = Library::open_in_memory().expect("open");
         library.scan_folder(dir.path()).expect("scan");
         let tracks = library.all_tracks().expect("tracks");

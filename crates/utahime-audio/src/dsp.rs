@@ -36,6 +36,8 @@ pub struct DspSettings {
     pub sound_field: f32,
     /// Playback speed, from [`MIN_SPEED`] to [`MAX_SPEED`].
     pub speed: f32,
+    /// Preamp gain in decibels, applied before the equalizer, from -12 to +12.
+    pub preamp: f32,
 }
 
 impl Default for DspSettings {
@@ -46,6 +48,7 @@ impl Default for DspSettings {
             reverb: 0.0,
             sound_field: 1.0,
             speed: 1.0,
+            preamp: 0.0,
         }
     }
 }
@@ -64,6 +67,7 @@ impl DspSettings {
             reverb: self.reverb.clamp(0.0, 1.0),
             sound_field: self.sound_field.clamp(0.0, 2.0),
             speed: self.speed.clamp(MIN_SPEED, MAX_SPEED),
+            preamp: self.preamp.clamp(-12.0, 12.0),
         }
     }
 
@@ -75,6 +79,7 @@ impl DspSettings {
             && self.reverb <= 0.0
             && (self.sound_field - 1.0).abs() < 0.01
             && (self.speed - 1.0).abs() < 0.000_1
+            && self.preamp.abs() < 0.01
     }
 }
 
@@ -547,6 +552,12 @@ impl DspChain {
                 left[0] = mid + side;
                 right[0] = mid - side;
             }
+            if settings.preamp.abs() > 0.01 {
+                let boost = 10f32.powf(settings.preamp / 20.0);
+                for sample in frame.iter_mut() {
+                    *sample *= boost;
+                }
+            }
         }
 
         if (settings.speed - 1.0).abs() > 0.000_1 {
@@ -757,6 +768,7 @@ mod tests {
             reverb: -1.0,
             sound_field: 9.0,
             speed: 0.1,
+            preamp: 40.0,
         }
         .clamped();
         assert!(settings.equalizer.iter().all(|gain| *gain == MAX_GAIN_DB));
@@ -764,5 +776,20 @@ mod tests {
         assert_eq!(settings.reverb, 0.0);
         assert_eq!(settings.sound_field, 2.0);
         assert_eq!(settings.speed, MIN_SPEED);
+        assert_eq!(settings.preamp, 12.0);
+    }
+
+    #[test]
+    fn the_preamp_scales_the_output() {
+        let mut chain = DspChain::new(format());
+        chain.update(DspSettings {
+            preamp: 6.0,
+            ..DspSettings::default()
+        });
+        let original = tone(1_000.0, 1_000, 0.1);
+        let mut samples = original.clone();
+        chain.process(&mut samples);
+        let ratio = peak(&samples) / peak(&original);
+        assert!((ratio - 1.995).abs() < 0.05, "ratio was {ratio}");
     }
 }

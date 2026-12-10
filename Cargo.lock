@@ -3025,6 +3025,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libloading 0.9.1",
+ "lofty",
  "symphonia",
  "tempfile",
  "thiserror 2.0.21",

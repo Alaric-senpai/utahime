@@ -1,5 +1,6 @@
 //! Play queue, shuffle, and repeat rules.
 
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Track;
@@ -219,6 +220,56 @@ impl Queue {
         }
     }
 
+    /// The tracks that could follow the current one, in order, never repeating a position
+    /// more than once.
+    ///
+    /// The playback engine receives this list so it can keep playing without asking the
+    /// interface for a decision, and can skip files that no longer decode.
+    #[must_use]
+    pub fn upcoming(&self, auto: bool, limit: usize) -> Vec<Track> {
+        if self.tracks.is_empty() || self.order.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        if auto && self.repeat == Repeat::One {
+            return self.current().cloned().into_iter().collect();
+        }
+        let len = self.order.len();
+        let mut upcoming = Vec::new();
+        let mut step = 1;
+        while step <= len && upcoming.len() < limit {
+            let index = self.pos + step;
+            let wrapped = if index < len {
+                index
+            } else if self.repeat == Repeat::All {
+                index % len
+            } else {
+                break;
+            };
+            if let Some(&track_index) = self.order.get(wrapped)
+                && let Some(track) = self.tracks.get(track_index)
+            {
+                upcoming.push(track.clone());
+            }
+            step += 1;
+        }
+        upcoming
+    }
+
+    /// Moves to the track at `path`, wherever it sits in the play order.
+    ///
+    /// The playback engine reports the file it actually started, which can differ from the
+    /// next position when it skipped files that no longer decode.
+    pub fn move_to_path(&mut self, path: &Path) -> Option<&Track> {
+        let position = (0..self.order.len()).find(|&step| {
+            self.order
+                .get(step)
+                .and_then(|&index| self.tracks.get(index))
+                .is_some_and(|track| track.path == path)
+        })?;
+        self.pos = position;
+        self.current()
+    }
+
     /// Moves to the previous track, wrapping with repeat-all.
     ///
     /// Returns `None` at the start of a non-repeating queue, without moving.
@@ -330,6 +381,37 @@ mod tests {
         queue.set_repeat(Repeat::One);
         assert_eq!(queue.next(true).map(|t| t.id), Some(TrackId(1)));
         assert_eq!(queue.next(false).map(|t| t.id), Some(TrackId(2)));
+    }
+
+    #[test]
+    fn move_to_path_finds_a_track_that_was_skipped_to() {
+        let mut queue = Queue::new(tracks(4), 0);
+        let found = queue
+            .move_to_path(Path::new("/music/2.flac"))
+            .map(|track| track.id);
+        assert_eq!(found, Some(TrackId(2)));
+        assert_eq!(queue.current_index(), Some(2));
+        assert!(
+            queue
+                .move_to_path(Path::new("/music/missing.flac"))
+                .is_none()
+        );
+        assert_eq!(queue.current_index(), Some(2));
+    }
+
+    #[test]
+    fn upcoming_lists_the_following_tracks_and_respects_repeat() {
+        let mut queue = Queue::new(tracks(3), 1);
+        let next: Vec<TrackId> = queue.upcoming(true, 10).iter().map(|t| t.id).collect();
+        assert_eq!(next, vec![TrackId(2)]);
+
+        queue.set_repeat(Repeat::All);
+        let wrapped: Vec<TrackId> = queue.upcoming(true, 10).iter().map(|t| t.id).collect();
+        assert_eq!(wrapped, vec![TrackId(2), TrackId(0), TrackId(1)]);
+
+        queue.set_repeat(Repeat::One);
+        let one: Vec<TrackId> = queue.upcoming(true, 10).iter().map(|t| t.id).collect();
+        assert_eq!(one, vec![TrackId(1)]);
     }
 
     #[test]

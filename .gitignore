@@ -1,2 +1,7 @@
 /target
 
+design/
+
+# Internal development notes and agent instructions stay local.
+docs/
+AGENTS.md

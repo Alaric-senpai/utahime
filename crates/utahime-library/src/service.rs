@@ -13,7 +13,7 @@ use std::time::Duration;
 use utahime_core::TrackId;
 use utahime_theme::Palette;
 
-use crate::db::{Library, LibraryError};
+use crate::db::{CleanupReport, Library, LibraryError};
 use crate::scan::ScanReport;
 use crate::tags::{TagEdit, write_cover, write_tags};
 
@@ -55,12 +55,19 @@ pub enum LibraryCommand {
         /// The new state.
         favourite: bool,
     },
+    /// Drop tracks whose files are gone, empty, or hold no audio.
+    Cleanup,
     /// Save a preference on the worker thread.
     SetSetting {
         /// The preference name.
         key: String,
         /// The new value.
         value: String,
+    },
+    /// Record that a track started playing, for the Recently Played view.
+    RecordPlay {
+        /// The track that started.
+        track: TrackId,
     },
     /// Save the track and position to restore at the next launch.
     SaveLastPlayed {
@@ -119,6 +126,11 @@ pub enum LibraryEvent {
     PlaylistsChanged,
     /// The set of favourite tracks changed.
     FavouritesChanged,
+    /// Dead-track cleanup finished.
+    CleanupFinished {
+        /// How many rows were dropped and why.
+        report: CleanupReport,
+    },
     /// A failure worth showing to the user.
     Error(String),
 }
@@ -154,6 +166,11 @@ impl LibraryHandle {
     /// Queues removal of `root` and its tracks.
     pub fn remove_folder(&self, root: PathBuf) {
         let _ = self.commands.send(LibraryCommand::RemoveFolder(root));
+    }
+
+    /// Queues a pass that drops tracks whose files can no longer be played.
+    pub fn cleanup(&self) {
+        let _ = self.commands.send(LibraryCommand::Cleanup);
     }
 
     /// Queues creation of a playlist.
@@ -195,6 +212,11 @@ impl LibraryHandle {
             key: key.into(),
             value: value.into(),
         });
+    }
+
+    /// Queues recording a play for the Recently Played history.
+    pub fn record_play(&self, track: TrackId) {
+        let _ = self.commands.send(LibraryCommand::RecordPlay { track });
     }
 
     /// Queues saving the last track and its position.
@@ -291,6 +313,18 @@ fn run_worker(
                     let _ = events.send(LibraryEvent::Error(error.to_string()));
                 }
             },
+            LibraryCommand::Cleanup => match library.clean_blank_audios() {
+                Ok(report) => {
+                    let changed = !report.is_empty();
+                    let _ = events.send(LibraryEvent::CleanupFinished { report });
+                    if changed {
+                        let _ = events.send(LibraryEvent::LibraryChanged);
+                    }
+                }
+                Err(error) => {
+                    let _ = events.send(LibraryEvent::Error(error.to_string()));
+                }
+            },
             LibraryCommand::CreatePlaylist(name) => {
                 if let Err(error) = library.create_playlist(&name) {
                     let _ = events.send(LibraryEvent::Error(error.to_string()));
@@ -332,6 +366,14 @@ fn run_worker(
             }
             LibraryCommand::SetSetting { key, value } => {
                 if let Err(error) = library.set_setting(&key, &value) {
+                    let _ = events.send(LibraryEvent::Error(error.to_string()));
+                }
+            }
+            LibraryCommand::RecordPlay { track } => {
+                let played_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs() as i64);
+                if let Err(error) = library.record_play(track, played_at) {
                     let _ = events.send(LibraryEvent::Error(error.to_string()));
                 }
             }
@@ -387,10 +429,31 @@ mod tests {
         }
     }
 
+    /// A short, valid WAV file: the scanner refuses files it cannot decode.
+    fn wav() -> Vec<u8> {
+        let sample_rate = 8_000u32;
+        let data_len = sample_rate * 2;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.extend_from_slice(&vec![1u8; data_len as usize]);
+        bytes
+    }
+
     #[test]
     fn scan_reports_progress_and_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("Alpha.mp3"), b"one").expect("write");
+        std::fs::write(dir.path().join("Alpha.wav"), wav()).expect("write");
         let wake = Arc::new(Counter::default());
         let handle =
             LibraryHandle::spawn(dir.path().join("library.db"), wake.clone()).expect("spawn");
@@ -449,7 +512,7 @@ mod tests {
     #[test]
     fn playlist_commands_report_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("Alpha.mp3"), b"one").expect("write");
+        std::fs::write(dir.path().join("Alpha.wav"), wav()).expect("write");
         let wake = Arc::new(Counter::default());
         let db = dir.path().join("library.db");
         let handle = LibraryHandle::spawn(db.clone(), wake).expect("spawn");
@@ -512,7 +575,7 @@ mod tests {
     #[test]
     fn favourite_commands_report_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("Alpha.mp3"), b"one").expect("write");
+        std::fs::write(dir.path().join("Alpha.wav"), wav()).expect("write");
         let wake = Arc::new(Counter::default());
         let db = dir.path().join("library.db");
         let handle = LibraryHandle::spawn(db.clone(), wake).expect("spawn");
@@ -562,7 +625,7 @@ mod tests {
     #[test]
     fn removing_a_folder_reports_the_count() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("Alpha.mp3"), b"one").expect("write");
+        std::fs::write(dir.path().join("Alpha.wav"), wav()).expect("write");
         let wake = Arc::new(Counter::default());
         let handle = LibraryHandle::spawn(dir.path().join("library.db"), wake).expect("spawn");
         handle.scan(dir.path().to_path_buf());

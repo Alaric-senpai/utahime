@@ -10,3 +10,43 @@ description = "A fast, low-memory local music player"
 utahime-app = { path = "../utahime-app", version = "0.1.0" }
 anyhow.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[package.metadata.packager]
+product-name = "Utahime"
+identifier = "com.alaricsenpai.utahime"
+description = "A fast, low-memory local music player"
+long-description = "Utahime plays local music files with instant startup, synced lyrics, and cover-based theming. It is fully offline: no network, no telemetry, no catalogs."
+authors = ["Alaric-senpai"]
+category = "Music"
+icons = [
+    "../../assets/icons/128x128.png",
+    "../../assets/icons/256x256.png",
+    "../../assets/icons/512x512.png",
+]
+before-packaging-command = "cargo build --release -p utahime"
+# Linux packages this release builds; the tarball and RPM are made by the workflow.
+formats = ["deb", "appimage", "pacman"]
+
+[package.metadata.packager.deb]
+package-name = "utahime"
+depends = [
+    "libx11-6",
+    "libx11-xcb1",
+    "libxcb1",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+    "libwayland-client0",
+    "fontconfig",
+    "libfontconfig1",
+    "libasound2t64 | libasound2",
+]
+
+[package.metadata.packager.pacman]
+depends = [
+    "libx11",
+    "libxcb",
+    "libxkbcommon",
+    "wayland",
+    "fontconfig",
+    "alsa-lib",
+]

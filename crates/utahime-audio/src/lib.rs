@@ -16,7 +16,7 @@ pub use dsp::{
     MIN_SPEED,
 };
 pub use output::{NullOutput, Output, system_output};
-pub use player::{OutputFactory, Player, PlayerCommand, PlayerEvent, PlayerState};
+pub use player::{OutputFactory, Player, PlayerCommand, PlayerEvent, PlayerState, ReplayGain};
 
 /// Errors from decoding or audio output.
 #[derive(Debug, thiserror::Error)]

@@ -78,7 +78,11 @@ impl Utahime {
     pub(crate) fn home_page(&mut self, ui: &mut Ui<'_>) {
         self.enter_view(View::Songs);
         let theme = ui.theme();
-        let quick: Vec<_> = self.songs.iter().take(3).cloned().collect();
+        let quick: Vec<_> = if self.recent.is_empty() {
+            self.songs.iter().take(3).cloned().collect()
+        } else {
+            self.recent.iter().take(3).cloned().collect()
+        };
         ui.column().fill().gap(gap::LG).children(|ui| {
             ui.row()
                 .w_fill()
@@ -96,31 +100,28 @@ impl Utahime {
                         }
                     }
                     ui.spacer();
-                    ui.text("Recently played").text_sm().muted().w(120);
-                    if ui
-                        .button("List")
-                        .icon(IconName::List)
-                        .small()
-                        .ghost()
-                        .icon_only()
-                        .tooltip("List view")
-                        .clicked()
-                    {
-                        self.notify("List view");
-                    }
-                    if ui
-                        .button("Grid")
-                        .icon(IconName::Table)
-                        .small()
-                        .ghost()
-                        .icon_only()
-                        .tooltip("Grid view")
-                        .clicked()
-                    {
-                        self.notify("Grid view");
-                    }
                 });
             if !quick.is_empty() {
+                // quick actions top bar
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(gap::MD)
+                    .children(|ui| {
+                        ui.text(if self.recent.is_empty() {
+                            "Start here"
+                        } else {
+                            "Jump back in"
+                        })
+                        .line_height(20)
+                        .mono()
+                        .font_medium();
+                        ui.spacer();
+                        if ui.button("See all").small().ghost().clicked() {
+                            use_navigate(ui).push("/recent");
+                        }
+                    });
+                // recently played
                 ui.row().w_fill().gap(gap::SM).children(|ui| {
                     for track in quick {
                         let active = self
@@ -175,6 +176,7 @@ impl Utahime {
                     }
                 });
             }
+            ui.text("Your library").font_medium();
             self.track_list(ui);
         });
     }

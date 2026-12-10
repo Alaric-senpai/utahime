@@ -45,3 +45,9 @@ cpui-icons = "=0.1.4"
 cpui-notify = "=0.1.4"
 cpui-router = "=0.1.0"
 souvlaki = { version = "=0.9.3", default-features = false, features = ["use_zbus"] }
+
+[profile.release]
+# Release builds are distributed, so trade compile time for a smaller, faster binary.
+lto = "fat"
+codegen-units = 1
+strip = true

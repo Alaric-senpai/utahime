@@ -1,0 +1,160 @@
+# Builds and publishes the Linux release assets.
+# It never runs on its own: the `release` environment must be approved by the
+# owner, and it is only triggered by a version tag or a manual dispatch.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release, for example v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux release
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      # Keyless Sigstore signing and build-provenance attestations.
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache builds
+        uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libwayland-dev libxkbcommon-dev wayland-protocols \
+            libasound2-dev zstd
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --all-targets
+
+      - name: Build
+        run: cargo build --release --locked -p utahime
+
+      - name: Install packaging tools
+        run: |
+          cargo install cargo-packager --locked
+          curl -fsSL -o /tmp/nfpm.tar.gz \
+            https://github.com/goreleaser/nfpm/releases/download/v2.49.1/nfpm_2.49.1_Linux_x86_64.tar.gz
+          sudo tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Package the tarball
+        id: package
+        run: |
+          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          name="utahime-${version}-linux-x86_64"
+          mkdir -p "dist/${name}"
+          cp target/release/utahime README.md LICENSE LICENSE-MIT LICENSE-APACHE "dist/${name}/"
+          cp -r assets "dist/${name}/"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Package deb, AppImage, and pacman
+        run: |
+          version="${{ steps.package.outputs.version }}"
+          cargo packager --release -p utahime
+          shopt -s nullglob
+          for file in target/release/*.deb; do
+            mv "$file" "dist/utahime_${version}_amd64.deb"
+          done
+          for file in target/release/*.AppImage; do
+            mv "$file" "dist/utahime-${version}-x86_64.AppImage"
+          done
+          for file in target/release/*.pkg.tar.zst; do
+            mv "$file" "dist/utahime-${version}-1-x86_64.pkg.tar.zst"
+          done
+          # Older cargo-packager releases emit a gzipped pacman package.
+          for file in target/release/*.pkg.tar.gz; do
+            gunzip -c "$file" | zstd -q -19 -o "dist/utahime-${version}-1-x86_64.pkg.tar.zst"
+          done
+
+      - name: Package the RPM
+        run: |
+          version="${{ steps.package.outputs.version }}"
+          sed "s/\${VERSION}/${version}/" nfpm.yaml > /tmp/nfpm.yaml
+          nfpm package --config /tmp/nfpm.yaml --packager rpm \
+            --target "dist/utahime-${version}-1.x86_64.rpm"
+
+      - name: Package the AUR PKGBUILD
+        run: |
+          version="${{ steps.package.outputs.version }}"
+          checksum="$(sha256sum "dist/utahime-${version}-linux-x86_64.tar.gz" | cut -d' ' -f1)"
+          sed -e "s/^pkgver=.*/pkgver=${version}/" \
+              -e "s/^sha256sums=.*/sha256sums=('${checksum}')/" \
+              packaging/aur/PKGBUILD > dist/PKGBUILD
+
+      - name: SBOM
+        run: |
+          cargo install cargo-cyclonedx --locked
+          cargo cyclonedx --format json --spec-version 1.5 -p utahime
+          cp ./*.cdx.json dist/
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' \
+            | sort | xargs sha256sum > SHA256SUMS
+
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: "dist/*"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Sign the checksums
+        working-directory: dist
+        run: |
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          gh release create "$TAG" \
+            dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.pkg.tar.zst dist/*.AppImage \
+            dist/PKGBUILD dist/SHA256SUMS dist/SHA256SUMS.sigstore.json \
+            dist/*.cdx.json \
+            --title "Utahime $TAG" --generate-notes
