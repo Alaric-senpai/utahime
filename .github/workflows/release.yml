@@ -92,7 +92,14 @@ jobs:
       - name: Package deb, AppImage, and pacman
         run: |
           version="${{ steps.package.outputs.version }}"
-          cargo packager --release -p utahime
+          # appimagetool refuses an AppRun that is not world-executable, and the
+          # cached AppRun can arrive as 0744. Retry once after widening the mode
+          # so a single bad cache entry cannot fail the release.
+          if ! cargo packager --release -p utahime; then
+            chmod -R a+rX "$HOME/.cache/.cargo-packager/AppImage" || true
+            chmod -R a+rX target/release/.cargo-packager/appimage || true
+            cargo packager --release -p utahime
+          fi
           shopt -s nullglob
           for file in target/release/*.deb; do
             mv "$file" "dist/utahime_${version}_amd64.deb"
