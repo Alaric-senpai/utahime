@@ -308,7 +308,10 @@ jobs:
             archlinux:latest \
             bash -c "pacman-key --init && pacman-key --populate archlinux && pacman -Sy --noconfirm --needed base-devel >/dev/null && useradd -m builder && chown -R builder /build && su builder -c 'cd /build && makepkg --noconfirm --nodeps'"
           mkdir -p dist
-          mv archpkg/*.pkg.tar.zst "dist/utahime-${VERSION}-1-x86_64.pkg.tar.zst"
+          # makepkg also emits a split -debug package; ship only the main one.
+          rm -f archpkg/*-debug-*.pkg.tar.zst
+          mv "archpkg/utahime-${VERSION}-1-x86_64.pkg.tar.zst" \
+            "dist/utahime-${VERSION}-1-x86_64.pkg.tar.zst"
 
       - name: Upload the pacman package
         uses: actions/upload-artifact@v4
