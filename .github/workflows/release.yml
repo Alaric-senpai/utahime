@@ -18,28 +18,45 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
-  linux:
-    name: Linux release
-    runs-on: ubuntu-24.04
-    environment: release
-    permissions:
-      contents: write
-      # Keyless Sigstore signing and build-provenance attestations.
-      id-token: write
-      attestations: write
+  meta:
+    name: Release metadata
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Resolve the tag and version
+        id: meta
+        run: |
+          tag="$RELEASE_TAG"
+          case "$tag" in
+            v*) ;;
+            *) echo "::error::The tag must start with 'v': $tag"; exit 1 ;;
+          esac
+          version="${tag#v}"
+          case "$version" in
+            *[!0-9.]*|"") echo "::error::Unusable version: $version"; exit 1 ;;
+          esac
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Lint, test, and build
+    runs-on: ubuntu-22.04
+    needs: meta
     steps:
       - name: Check out the release commit
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-          fetch-depth: 0
+          ref: ${{ needs.meta.outputs.tag }}
 
       - name: Install the pinned toolchain
         uses: dtolnay/rust-toolchain@1.98.1
@@ -68,100 +85,447 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p utahime
 
-      - name: Install packaging tools
+      - name: Install cargo-packager
         run: |
-          cargo install cargo-packager --locked
-          curl -fsSL -o /tmp/nfpm.tar.gz \
-            https://github.com/goreleaser/nfpm/releases/download/v2.49.1/nfpm_2.49.1_Linux_x86_64.tar.gz
-          sudo tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
-          nfpm --version
+          cargo install cargo-packager --version 0.11.8 --locked
+          cp "$(command -v cargo-packager)" target/release/cargo-packager
 
-      - name: Package the tarball
-        id: package
+      - name: Upload the release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-binary
+          path: target/release/utahime
+          if-no-files-found: error
+
+      - name: Upload cargo-packager
+        uses: actions/upload-artifact@v4
+        with:
+          name: packager-tool
+          path: target/release/cargo-packager
+          if-no-files-found: error
+
+  package-tarball:
+    name: Package the tarball and AUR PKGBUILD
+    runs-on: ubuntu-22.04
+    needs: [meta, build]
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Download the release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: app-binary
+          path: target/release
+
+      - name: Make the binary executable
+        run: chmod +x target/release/utahime
+
+      - name: Stage and archive the tarball
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          version="${tag#v}"
-          name="utahime-${version}-linux-x86_64"
+          name="utahime-${VERSION}-linux-x86_64"
           mkdir -p "dist/${name}"
           cp target/release/utahime README.md LICENSE LICENSE-MIT LICENSE-APACHE "dist/${name}/"
           cp -r assets "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Package deb, AppImage, and pacman
+      - name: Generate the AUR PKGBUILD
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          version="${{ steps.package.outputs.version }}"
-          # appimagetool refuses an AppRun that is not world-executable, and the
-          # cached AppRun can arrive as 0744. Retry once after widening the mode
-          # so a single bad cache entry cannot fail the release.
-          if ! cargo packager --release -p utahime; then
-            chmod -R a+rX "$HOME/.cache/.cargo-packager/AppImage" || true
-            chmod -R a+rX target/release/.cargo-packager/appimage || true
-            cargo packager --release -p utahime
-          fi
-          shopt -s nullglob
-          for file in target/release/*.deb; do
-            mv "$file" "dist/utahime_${version}_amd64.deb"
-          done
-          for file in target/release/*.AppImage; do
-            mv "$file" "dist/utahime-${version}-x86_64.AppImage"
-          done
-          for file in target/release/*.pkg.tar.zst; do
-            mv "$file" "dist/utahime-${version}-1-x86_64.pkg.tar.zst"
-          done
-          # Older cargo-packager releases emit a gzipped pacman package.
-          for file in target/release/*.pkg.tar.gz; do
-            gunzip -c "$file" | zstd -q -19 -o "dist/utahime-${version}-1-x86_64.pkg.tar.zst"
-          done
-
-      - name: Package the RPM
-        run: |
-          version="${{ steps.package.outputs.version }}"
-          sed "s/\${VERSION}/${version}/" nfpm.yaml > /tmp/nfpm.yaml
-          nfpm package --config /tmp/nfpm.yaml --packager rpm \
-            --target "dist/utahime-${version}-1.x86_64.rpm"
-
-      - name: Package the AUR PKGBUILD
-        run: |
-          version="${{ steps.package.outputs.version }}"
-          checksum="$(sha256sum "dist/utahime-${version}-linux-x86_64.tar.gz" | cut -d' ' -f1)"
-          sed -e "s/^pkgver=.*/pkgver=${version}/" \
+          checksum="$(sha256sum "dist/utahime-${VERSION}-linux-x86_64.tar.gz" | cut -d' ' -f1)"
+          sed -e "s/^pkgver=.*/pkgver=${VERSION}/" \
               -e "s/^sha256sums=.*/sha256sums=('${checksum}')/" \
               packaging/aur/PKGBUILD > dist/PKGBUILD
 
-      - name: SBOM
+      - name: Upload the tarball assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-tarball
+          path: |
+            dist/utahime-*-linux-x86_64.tar.gz
+            dist/PKGBUILD
+          if-no-files-found: error
+
+  package-deb:
+    name: Package the .deb
+    runs-on: ubuntu-22.04
+    needs: [meta, build]
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@1.98.1
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libwayland-dev libxkbcommon-dev wayland-protocols libasound2-dev
+
+      - name: Download the release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: app-binary
+          path: target/release
+
+      - name: Download cargo-packager
+        uses: actions/download-artifact@v4
+        with:
+          name: packager-tool
+          path: /tmp/packager
+
+      - name: Package the .deb
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          chmod +x target/release/utahime /tmp/packager/cargo-packager
+          # The binary is already built; stop cargo-packager from rebuilding it.
+          sed -i 's|^before-packaging-command = .*|before-packaging-command = "true"|' \
+            crates/utahime/Cargo.toml
+          /tmp/packager/cargo-packager --release -p utahime --formats deb
+          mkdir -p dist
+          mv target/release/utahime_*.deb "dist/utahime_${VERSION}_amd64.deb"
+
+      - name: Upload the .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  package-appimage:
+    name: Package the AppImage
+    runs-on: ubuntu-22.04
+    needs: [meta, build]
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@1.98.1
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libwayland-dev libxkbcommon-dev wayland-protocols libasound2-dev
+
+      - name: Download the release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: app-binary
+          path: target/release
+
+      - name: Download cargo-packager
+        uses: actions/download-artifact@v4
+        with:
+          name: packager-tool
+          path: /tmp/packager
+
+      - name: Package the AppImage
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          chmod +x target/release/utahime /tmp/packager/cargo-packager
+          # The binary is already built; stop cargo-packager from rebuilding it.
+          sed -i 's|^before-packaging-command = .*|before-packaging-command = "true"|' \
+            crates/utahime/Cargo.toml
+          # appimagetool refuses an AppRun that is not world-executable. The
+          # cached AppRun arrives as 0764 and cp makes it 0744, so retry once
+          # after widening the mode.
+          if ! /tmp/packager/cargo-packager --release -p utahime --formats appimage; then
+            chmod -R a+rX "$HOME/.cache/.cargo-packager/AppImage" || true
+            chmod -R a+rX target/release/.cargo-packager/appimage || true
+            /tmp/packager/cargo-packager --release -p utahime --formats appimage
+          fi
+          mkdir -p dist
+          mv target/release/*.AppImage "dist/utahime-${VERSION}-x86_64.AppImage"
+
+      - name: Upload the AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-appimage
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  package-pacman:
+    name: Package the pacman package
+    runs-on: ubuntu-22.04
+    needs: [meta, build]
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@1.98.1
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libwayland-dev libxkbcommon-dev wayland-protocols libasound2-dev
+
+      - name: Download the release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: app-binary
+          path: target/release
+
+      - name: Download cargo-packager
+        uses: actions/download-artifact@v4
+        with:
+          name: packager-tool
+          path: /tmp/packager
+
+      - name: Build the pacman package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          chmod +x target/release/utahime /tmp/packager/cargo-packager
+          # The binary is already built; stop cargo-packager from rebuilding it.
+          sed -i 's|^before-packaging-command = .*|before-packaging-command = "true"|' \
+            crates/utahime/Cargo.toml
+          /tmp/packager/cargo-packager --release -p utahime --formats pacman
+          # cargo-packager writes the Arch tarball and a PKGBUILD; makepkg is
+          # only available inside Arch.
+          mkdir -p archpkg
+          cp "target/release/utahime_${VERSION}_x86_64.tar.gz" target/release/PKGBUILD archpkg/
+          docker run --rm --volume "$GITHUB_WORKSPACE/archpkg:/build" --workdir /build \
+            archlinux:latest \
+            bash -c "pacman-key --init && pacman-key --populate archlinux && pacman -Sy --noconfirm --needed base-devel >/dev/null && useradd -m builder && chown -R builder /build && su builder -c 'cd /build && makepkg --noconfirm --nodeps'"
+          mkdir -p dist
+          mv archpkg/*.pkg.tar.zst "dist/utahime-${VERSION}-1-x86_64.pkg.tar.zst"
+
+      - name: Upload the pacman package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-pacman
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error
+
+  package-rpm:
+    name: Package the .rpm
+    runs-on: ubuntu-22.04
+    needs: [meta, build]
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Download the release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: app-binary
+          path: target/release
+
+      - name: Package the .rpm
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          chmod +x target/release/utahime
+          curl -fsSL -o /tmp/nfpm.tar.gz \
+            https://github.com/goreleaser/nfpm/releases/download/v2.49.1/nfpm_2.49.1_Linux_x86_64.tar.gz
+          sudo tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+          sed "s/\${VERSION}/${VERSION}/" nfpm.yaml > /tmp/nfpm.yaml
+          mkdir -p dist
+          nfpm package --config /tmp/nfpm.yaml --packager rpm \
+            --target "dist/utahime-${VERSION}-1.x86_64.rpm"
+
+      - name: Upload the .rpm
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  sbom:
+    name: Generate the SBOM
+    runs-on: ubuntu-22.04
+    needs: [meta, build]
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@1.98.1
+
+      - name: Generate the SBOM
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           cargo install cargo-cyclonedx --locked
-          cargo cyclonedx --format json --spec-version 1.5 -p utahime
-          cp ./*.cdx.json dist/
+          # cargo-cyclonedx has no package selector, so run it in the binary crate.
+          (cd crates/utahime && cargo cyclonedx --format json --spec-version 1.5)
+          mkdir -p dist
+          find crates/utahime -maxdepth 1 -name '*.cdx.json' \
+            -exec cp {} "dist/utahime-${VERSION}.cdx.json" \;
+          test -f "dist/utahime-${VERSION}.cdx.json"
 
-      - name: Checksums
+      - name: Upload the SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: dist/*.cdx.json
+          if-no-files-found: error
+
+  checksums:
+    name: Checksums
+    runs-on: ubuntu-22.04
+    needs: [meta, package-tarball, package-deb, package-appimage, package-pacman, package-rpm, sbom]
+    steps:
+      - name: Download every asset
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download the SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom
+          path: dist
+
+      - name: Write SHA256SUMS
         working-directory: dist
         run: |
           find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' \
             | sort | xargs sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload the checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
+  attest:
+    name: Attest the build provenance
+    runs-on: ubuntu-22.04
+    needs: checksums
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download every asset
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download the SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom
+          path: dist
+
+      - name: Download the checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: checksums
+          path: dist
 
       - name: Attest the build provenance
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: "dist/*"
 
+  sign:
+    name: Sign the checksums
+    runs-on: ubuntu-22.04
+    needs: checksums
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download the checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: checksums
+          path: dist
+
       - name: Install cosign
         uses: sigstore/cosign-installer@v4.1.4
 
       - name: Sign the checksums
         working-directory: dist
+        run: cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+
+      - name: Upload the signature
+        uses: actions/upload-artifact@v4
+        with:
+          name: signature
+          path: dist/SHA256SUMS.sigstore.json
+          if-no-files-found: error
+
+  publish:
+    name: Publish the GitHub release
+    runs-on: ubuntu-22.04
+    needs: [meta, package-tarball, package-deb, package-appimage, package-pacman, package-rpm, sbom, checksums, attest, sign]
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Download every asset
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download the SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom
+          path: dist
+
+      - name: Download the checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: checksums
+          path: dist
+
+      - name: Download the signature
+        uses: actions/download-artifact@v4
+        with:
+          name: signature
+          path: dist
+
+      - name: Check the asset set
         run: |
-          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          ls -l dist
+          test -f dist/SHA256SUMS
+          test -f dist/SHA256SUMS.sigstore.json
+          test -n "$(ls dist/*.cdx.json)"
 
       - name: Publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.package.outputs.tag }}
+          TAG: ${{ needs.meta.outputs.tag }}
         run: |
-          gh release create "$TAG" \
-            dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.pkg.tar.zst dist/*.AppImage \
-            dist/PKGBUILD dist/SHA256SUMS dist/SHA256SUMS.sigstore.json \
-            dist/*.cdx.json \
-            --title "Utahime $TAG" --generate-notes
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "Utahime $TAG" --generate-notes
+          fi

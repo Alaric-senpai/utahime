@@ -29,7 +29,7 @@ a GPU.
 ## Install (Linux, x86_64)
 
 Download the file for your distribution from the
-[releases page](https://github.com/alaricsenpai/utahime/releases).
+[releases page](https://github.com/Alaric-senpai/utahime/releases).
 
 ```sh
 # Debian / Ubuntu
@@ -75,14 +75,14 @@ build-provenance attestation for each asset, and a CycloneDX SBOM.
 # Check the signature of the checksums (keyless, signed by this repository's workflow)
 cosign verify-blob SHA256SUMS \
   --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity-regexp 'https://github.com/alaricsenpai/utahime/.*' \
+  --certificate-identity-regexp 'https://github.com/Alaric-senpai/utahime/.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 
 # Check the downloaded files against it
 sha256sum -c SHA256SUMS
 
 # Or check provenance with the GitHub CLI
-gh attestation verify utahime_<version>_amd64.deb --repo alaricsenpai/utahime
+gh attestation verify utahime_<version>_amd64.deb --repo Alaric-senpai/utahime
 ```
 
 ## Contributing

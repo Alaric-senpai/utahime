@@ -11,7 +11,7 @@ priority: optional
 maintainer: Alaric-senpai <ckagenou96@gmail.com>
 description: A fast, low-memory local music player
 vendor: Utahime
-homepage: https://github.com/alaricsenpai/utahime
+homepage: https://github.com/Alaric-senpai/utahime
 license: MIT OR Apache-2.0
 
 # Fedora, RHEL, and openSUSE package names.
