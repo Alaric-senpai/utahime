@@ -260,66 +260,6 @@ jobs:
           path: dist/*.AppImage
           if-no-files-found: error
 
-  package-pacman:
-    name: Package the pacman package
-    runs-on: ubuntu-22.04
-    needs: [meta, build]
-    steps:
-      - name: Check out the release commit
-        uses: actions/checkout@v7.0.1
-        with:
-          ref: ${{ needs.meta.outputs.tag }}
-
-      - name: Install the pinned toolchain
-        uses: dtolnay/rust-toolchain@1.98.1
-
-      - name: Install system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig1-dev libwayland-dev libxkbcommon-dev wayland-protocols libasound2-dev
-
-      - name: Download the release binary
-        uses: actions/download-artifact@v4
-        with:
-          name: app-binary
-          path: target/release
-
-      - name: Download cargo-packager
-        uses: actions/download-artifact@v4
-        with:
-          name: packager-tool
-          path: /tmp/packager
-
-      - name: Build the pacman package
-        env:
-          VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          chmod +x target/release/utahime /tmp/packager/cargo-packager
-          # The binary is already built; stop cargo-packager from rebuilding it.
-          sed -i 's|^before-packaging-command = .*|before-packaging-command = "true"|' \
-            crates/utahime/Cargo.toml
-          /tmp/packager/cargo-packager --release -p utahime --formats pacman
-          # cargo-packager writes the Arch tarball and a PKGBUILD; makepkg is
-          # only available inside Arch.
-          mkdir -p archpkg
-          cp "target/release/utahime_${VERSION}_x86_64.tar.gz" target/release/PKGBUILD archpkg/
-          docker run --rm --volume "$GITHUB_WORKSPACE/archpkg:/build" --workdir /build \
-            archlinux:latest \
-            bash -c "pacman-key --init && pacman-key --populate archlinux && pacman -Sy --noconfirm --needed base-devel >/dev/null && useradd -m builder && chown -R builder /build && su builder -c 'cd /build && makepkg --noconfirm --nodeps'"
-          mkdir -p dist
-          # makepkg also emits a split -debug package; ship only the main one.
-          rm -f archpkg/*-debug-*.pkg.tar.zst
-          mv "archpkg/utahime-${VERSION}-1-x86_64.pkg.tar.zst" \
-            "dist/utahime-${VERSION}-1-x86_64.pkg.tar.zst"
-
-      - name: Upload the pacman package
-        uses: actions/upload-artifact@v4
-        with:
-          name: pkg-pacman
-          path: dist/*.pkg.tar.zst
-          if-no-files-found: error
-
   package-rpm:
     name: Package the .rpm
     runs-on: ubuntu-22.04
@@ -391,7 +331,7 @@ jobs:
   checksums:
     name: Checksums
     runs-on: ubuntu-22.04
-    needs: [meta, package-tarball, package-deb, package-appimage, package-pacman, package-rpm, sbom]
+    needs: [meta, package-tarball, package-deb, package-appimage, package-rpm, sbom]
     steps:
       - name: Download every asset
         uses: actions/download-artifact@v4
@@ -484,7 +424,7 @@ jobs:
   publish:
     name: Publish the GitHub release
     runs-on: ubuntu-22.04
-    needs: [meta, package-tarball, package-deb, package-appimage, package-pacman, package-rpm, sbom, checksums, attest, sign]
+    needs: [meta, package-tarball, package-deb, package-appimage, package-rpm, sbom, checksums, attest, sign]
     environment: release
     permissions:
       contents: write

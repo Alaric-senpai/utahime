@@ -38,9 +38,6 @@ sudo apt install ./utahime_<version>_amd64.deb
 # Fedora / RHEL / openSUSE
 sudo dnf install ./utahime-<version>-1.x86_64.rpm
 
-# Arch
-sudo pacman -U utahime-<version>-1-x86_64.pkg.tar.zst
-
 # Portable AppImage
 chmod +x utahime-<version>-x86_64.AppImage
 ./utahime-<version>-x86_64.AppImage
