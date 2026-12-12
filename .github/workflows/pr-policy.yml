@@ -1,0 +1,36 @@
+name: PR policy
+
+# `main` is production. The only pull request it accepts is the release pull
+# request from `dev`, so the release workflow always runs for a merge that
+# passed review on the integration branch.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: PR source policy
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require dev as the source branch
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$BASE_REF" != "main" ]; then
+            exit 0
+          fi
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "::error::Pull requests into main must come from this repository's dev branch."
+            exit 1
+          fi
+          if [ "$HEAD_REF" != "dev" ]; then
+            echo "::error::Only dev may be merged into main, not ${HEAD_REF}."
+            exit 1
+          fi
+          echo "Source branch is dev."

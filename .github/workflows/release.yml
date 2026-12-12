@@ -1,52 +1,57 @@
 # Builds and publishes the Linux release assets.
-# It never runs on its own: the `release` environment must be approved by the
-# owner, and it is only triggered by a version tag or a manual dispatch.
+# A release starts only when a pull request from `dev` is merged into `main`.
+# The version comes from `crates/utahime/Cargo.toml`, the tag is created here,
+# and publishing waits for the `release` environment approval.
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to release, for example v0.1.0"
-        required: true
-        type: string
+  pull_request:
+    types: [closed]
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  group: release-${{ github.sha }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
-  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
   meta:
     name: Release metadata
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.ref == 'dev'
     runs-on: ubuntu-22.04
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      ref: ${{ steps.meta.outputs.ref }}
     steps:
-      - name: Resolve the tag and version
+      - name: Resolve the version, tag, and commit
         id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          tag="$RELEASE_TAG"
-          case "$tag" in
-            v*) ;;
-            *) echo "::error::The tag must start with 'v': $tag"; exit 1 ;;
-          esac
-          version="${tag#v}"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/utahime/Cargo.toml | head -n1)"
           case "$version" in
             *[!0-9.]*|"") echo "::error::Unusable version: $version"; exit 1 ;;
           esac
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          ref="${{ github.event.pull_request.merge_commit_sha }}"
+          if [ -z "$ref" ]; then
+            echo "::error::The pull request has no merge commit"; exit 1
+          fi
+          tag="v${version}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists; bump the version in crates/utahime/Cargo.toml"; exit 1
+          fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
 
   build:
     name: Lint, test, and build
@@ -56,7 +61,7 @@ jobs:
       - name: Check out the release commit
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ needs.meta.outputs.tag }}
+          ref: ${{ needs.meta.outputs.ref }}
 
       - name: Install the pinned toolchain
         uses: dtolnay/rust-toolchain@1.98.1
@@ -112,7 +117,7 @@ jobs:
       - name: Check out the release commit
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ needs.meta.outputs.tag }}
+          ref: ${{ needs.meta.outputs.ref }}
 
       - name: Download the release binary
         uses: actions/download-artifact@v4
@@ -159,7 +164,7 @@ jobs:
       - name: Check out the release commit
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ needs.meta.outputs.tag }}
+          ref: ${{ needs.meta.outputs.ref }}
 
       - name: Install the pinned toolchain
         uses: dtolnay/rust-toolchain@1.98.1
@@ -211,7 +216,7 @@ jobs:
       - name: Check out the release commit
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ needs.meta.outputs.tag }}
+          ref: ${{ needs.meta.outputs.ref }}
 
       - name: Install the pinned toolchain
         uses: dtolnay/rust-toolchain@1.98.1
@@ -268,7 +273,7 @@ jobs:
       - name: Check out the release commit
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ needs.meta.outputs.tag }}
+          ref: ${{ needs.meta.outputs.ref }}
 
       - name: Download the release binary
         uses: actions/download-artifact@v4
@@ -304,7 +309,7 @@ jobs:
       - name: Check out the release commit
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ needs.meta.outputs.tag }}
+          ref: ${{ needs.meta.outputs.ref }}
 
       - name: Install the pinned toolchain
         uses: dtolnay/rust-toolchain@1.98.1
@@ -421,10 +426,122 @@ jobs:
           path: dist/SHA256SUMS.sigstore.json
           if-no-files-found: error
 
+  notes:
+    name: Write the release notes
+    runs-on: ubuntu-22.04
+    needs: meta
+    steps:
+      - name: Check out the release commit with its history
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+          fetch-depth: 0
+
+      - name: Generate the detailed release notes
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          REF: ${{ needs.meta.outputs.ref }}
+        run: |
+          set -euo pipefail
+          previous="$(git describe --tags --abbrev=0 "${REF}^" 2>/dev/null || true)"
+          if [ -n "$previous" ]; then
+            range="${previous}..${REF}"
+          else
+            range="$REF"
+          fi
+
+          {
+            echo "# Utahime ${VERSION}"
+            echo
+            echo "Released on $(date -u +'%Y-%m-%d')."
+            echo
+            echo "This is the full changelog for \`${TAG}\`, generated from every commit"
+            echo "merged from \`dev\` into \`main\`."
+            echo
+            if [ -n "$previous" ]; then
+              echo "Changes since [\`${previous}\`](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${previous}):"
+            else
+              echo "First tagged release."
+            fi
+            echo
+          } > RELEASE_NOTES.md
+
+          add_section() {
+            title="$1"
+            pattern="$2"
+            body="$(git log --no-merges -E --grep="$pattern" \
+              --format='- %s (`%h`)' "$range" || true)"
+            if [ -n "$body" ]; then
+              printf '### %s\n\n%s\n\n' "$title" "$body" >> RELEASE_NOTES.md
+            fi
+          }
+
+          add_section "Features" '^feat(\(.+\))?:'
+          add_section "Fixes" '^fix(\(.+\))?:'
+          add_section "Performance" '^perf(\(.+\))?:'
+          add_section "Refactoring" '^refactor(\(.+\))?:'
+          add_section "Documentation" '^docs(\(.+\))?:'
+          add_section "Build and packaging" '^(build|ci)(\(.+\))?:'
+          add_section "Tests and chores" '^(test|chore|style)(\(.+\))?:'
+
+          {
+            echo "### Everything in this release"
+            echo
+            git log --no-merges --format='- %s (`%h`) - %an' "$range"
+            echo
+            echo "### Contributors"
+            echo
+            git log --no-merges --format='%an <%ae>' "$range" | sort -u | sed 's/^/- /'
+            echo
+            echo "## Install"
+            echo
+            echo '```sh'
+            echo "# Debian / Ubuntu"
+            echo "sudo apt install ./utahime_${VERSION}_amd64.deb"
+            echo
+            echo "# Fedora / RHEL / openSUSE"
+            echo "sudo dnf install ./utahime-${VERSION}-1.x86_64.rpm"
+            echo
+            echo "# Arch (AUR utahime-bin, with the published PKGBUILD)"
+            echo "makepkg -si"
+            echo
+            echo "# Portable AppImage"
+            echo "chmod +x utahime-${VERSION}-x86_64.AppImage"
+            echo "./utahime-${VERSION}-x86_64.AppImage"
+            echo
+            echo "# Portable tarball"
+            echo "tar -xzf utahime-${VERSION}-linux-x86_64.tar.gz"
+            echo "./utahime-${VERSION}-linux-x86_64/utahime"
+            echo '```'
+            echo
+            echo "## Verify this release"
+            echo
+            echo '```sh'
+            echo "sha256sum -c SHA256SUMS"
+            echo "cosign verify-blob SHA256SUMS \\"
+            echo "  --bundle SHA256SUMS.sigstore.json \\"
+            echo "  --certificate-identity-regexp 'https://github.com/${GITHUB_REPOSITORY}/.*' \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+            echo "gh attestation verify utahime_${VERSION}_amd64.deb --repo ${GITHUB_REPOSITORY}"
+            echo '```'
+            echo
+            echo "A CycloneDX SBOM (\`utahime-${VERSION}.cdx.json\`) is attached alongside the packages."
+          } >> RELEASE_NOTES.md
+
+          cat RELEASE_NOTES.md
+
+      - name: Upload the release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: RELEASE_NOTES.md
+          if-no-files-found: error
+
   publish:
     name: Publish the GitHub release
     runs-on: ubuntu-22.04
-    needs: [meta, package-tarball, package-deb, package-appimage, package-rpm, sbom, checksums, attest, sign]
+    needs: [meta, notes, package-tarball, package-deb, package-appimage, package-rpm, sbom, checksums, attest, sign]
     environment: release
     permissions:
       contents: write
@@ -454,22 +571,33 @@ jobs:
           name: signature
           path: dist
 
+      - name: Download the release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: .
+
       - name: Check the asset set
         run: |
           ls -l dist
           test -f dist/SHA256SUMS
           test -f dist/SHA256SUMS.sigstore.json
           test -n "$(ls dist/*.cdx.json)"
+          test -s RELEASE_NOTES.md
 
       - name: Publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.meta.outputs.tag }}
+          REF: ${{ needs.meta.outputs.ref }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file RELEASE_NOTES.md
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
-              --title "Utahime $TAG" --generate-notes
+              --title "Utahime $TAG" \
+              --notes-file RELEASE_NOTES.md \
+              --target "$REF"
           fi
