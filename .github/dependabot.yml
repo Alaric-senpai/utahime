@@ -1,11 +1,18 @@
 version: 2
 
+# Scheduled version-update pull requests are disabled on purpose: Dependabot
+# should only open a pull request when an advisory (CVE/GHSA) affects a
+# dependency. Security updates are configured in the repository settings under
+# Settings -> Code security -> Dependabot alerts and security updates.
+#
+# Set open-pull-requests-limit back to a positive number to re-enable routine
+# version updates.
 updates:
   - package-ecosystem: cargo
     directory: "/"
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     groups:
       cargo:
         patterns: ["*"]
@@ -14,7 +21,7 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     groups:
       actions:
         patterns: ["*"]
