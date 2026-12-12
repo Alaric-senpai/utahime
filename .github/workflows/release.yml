@@ -64,7 +64,7 @@ jobs:
           ref: ${{ needs.meta.outputs.ref }}
 
       - name: Install the pinned toolchain
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.120.0
         with:
           components: rustfmt, clippy
 
@@ -96,14 +96,14 @@ jobs:
           cp "$(command -v cargo-packager)" target/release/cargo-packager
 
       - name: Upload the release binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: app-binary
           path: target/release/utahime
           if-no-files-found: error
 
       - name: Upload cargo-packager
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: packager-tool
           path: target/release/cargo-packager
@@ -120,7 +120,7 @@ jobs:
           ref: ${{ needs.meta.outputs.ref }}
 
       - name: Download the release binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: app-binary
           path: target/release
@@ -148,7 +148,7 @@ jobs:
               packaging/aur/PKGBUILD > dist/PKGBUILD
 
       - name: Upload the tarball assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pkg-tarball
           path: |
@@ -167,7 +167,7 @@ jobs:
           ref: ${{ needs.meta.outputs.ref }}
 
       - name: Install the pinned toolchain
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.120.0
 
       - name: Install system libraries
         run: |
@@ -176,13 +176,13 @@ jobs:
             libfontconfig1-dev libwayland-dev libxkbcommon-dev wayland-protocols libasound2-dev
 
       - name: Download the release binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: app-binary
           path: target/release
 
       - name: Download cargo-packager
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: packager-tool
           path: /tmp/packager
@@ -200,7 +200,7 @@ jobs:
           mv target/release/utahime_*.deb "dist/utahime_${VERSION}_amd64.deb"
 
       - name: Upload the .deb
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pkg-deb
           path: dist/*.deb
@@ -219,7 +219,7 @@ jobs:
           ref: ${{ needs.meta.outputs.ref }}
 
       - name: Install the pinned toolchain
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.120.0
 
       - name: Install system libraries
         run: |
@@ -228,13 +228,13 @@ jobs:
             libfontconfig1-dev libwayland-dev libxkbcommon-dev wayland-protocols libasound2-dev
 
       - name: Download the release binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: app-binary
           path: target/release
 
       - name: Download cargo-packager
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: packager-tool
           path: /tmp/packager
@@ -259,7 +259,7 @@ jobs:
           mv target/release/*.AppImage "dist/utahime-${VERSION}-x86_64.AppImage"
 
       - name: Upload the AppImage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pkg-appimage
           path: dist/*.AppImage
@@ -276,7 +276,7 @@ jobs:
           ref: ${{ needs.meta.outputs.ref }}
 
       - name: Download the release binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: app-binary
           path: target/release
@@ -295,7 +295,7 @@ jobs:
             --target "dist/utahime-${VERSION}-1.x86_64.rpm"
 
       - name: Upload the .rpm
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pkg-rpm
           path: dist/*.rpm
@@ -312,7 +312,7 @@ jobs:
           ref: ${{ needs.meta.outputs.ref }}
 
       - name: Install the pinned toolchain
-        uses: dtolnay/rust-toolchain@1.98.1
+        uses: dtolnay/rust-toolchain@1.120.0
 
       - name: Generate the SBOM
         env:
@@ -327,7 +327,7 @@ jobs:
           test -f "dist/utahime-${VERSION}.cdx.json"
 
       - name: Upload the SBOM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sbom
           path: dist/*.cdx.json
@@ -339,14 +339,14 @@ jobs:
     needs: [meta, package-tarball, package-deb, package-appimage, package-rpm, sbom]
     steps:
       - name: Download every asset
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: pkg-*
           path: dist
           merge-multiple: true
 
       - name: Download the SBOM
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sbom
           path: dist
@@ -359,7 +359,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Upload the checksums
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: checksums
           path: dist/SHA256SUMS
@@ -375,20 +375,20 @@ jobs:
       attestations: write
     steps:
       - name: Download every asset
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: pkg-*
           path: dist
           merge-multiple: true
 
       - name: Download the SBOM
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sbom
           path: dist
 
       - name: Download the checksums
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: checksums
           path: dist
@@ -407,7 +407,7 @@ jobs:
       id-token: write
     steps:
       - name: Download the checksums
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: checksums
           path: dist
@@ -420,7 +420,7 @@ jobs:
         run: cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
 
       - name: Upload the signature
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: signature
           path: dist/SHA256SUMS.sigstore.json
@@ -532,7 +532,7 @@ jobs:
           cat RELEASE_NOTES.md
 
       - name: Upload the release notes
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-notes
           path: RELEASE_NOTES.md
@@ -547,32 +547,32 @@ jobs:
       contents: write
     steps:
       - name: Download every asset
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: pkg-*
           path: dist
           merge-multiple: true
 
       - name: Download the SBOM
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sbom
           path: dist
 
       - name: Download the checksums
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: checksums
           path: dist
 
       - name: Download the signature
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: signature
           path: dist
 
       - name: Download the release notes
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-notes
           path: .
